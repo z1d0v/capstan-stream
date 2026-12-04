@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: MIT
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build aarch64 release tarball
+    needs: [ci]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA development libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package release archive
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            tag="${INPUT_TAG:-v${version}}"
+          fi
+          if [ "${tag}" != "v${version}" ]; then
+            echo "error: tag '${tag}' does not match Cargo.toml version ('${version}')" >&2
+            exit 1
+          fi
+          stage="${RUNNER_TEMP}/capstan-stream-${tag}-linux-aarch64"
+          rm -rf "${stage}"
+          mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/share/systemd/user" "${stage}/share/applications"
+          cp target/release/capstan-stream "${stage}/bin/capstan-stream"
+          strip "${stage}/bin/capstan-stream" || true
+          cp ui/capstan-stream-ui "${stage}/bin/capstan-stream-ui"
+          cp -a ui/capstan_stream_ui "${stage}/lib/"
+          find "${stage}/lib" -name '__pycache__' -type d -exec rm -rf {} +
+          cp packaging/capstan-stream.service "${stage}/share/systemd/user/"
+          cp packaging/capstan-stream-ui.desktop "${stage}/share/applications/"
+          cp LICENSE README.md CHANGELOG.md "${stage}/"
+          mkdir -p dist
+          tar -czf "dist/capstan-stream-${tag}-linux-aarch64.tar.gz" -C "${RUNNER_TEMP}" "capstan-stream-${tag}-linux-aarch64"
+          (cd dist && sha256sum "capstan-stream-${tag}-linux-aarch64.tar.gz" > SHA256SUMS)
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capstan-stream-aarch64
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release
+    needs: [ci, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v${version}"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: capstan-stream-aarch64
+          path: dist
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY' > dist/NOTES.md
+          import os, re
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              flags=re.M | re.S,
+          )
+          if m:
+              print(m.group(1).strip())
+          else:
+              print(f"capstan-stream {ver} release.")
+          print()
+          print("### Release Assets")
+          print(f"- `capstan-stream-{tag}-linux-aarch64.tar.gz` — stripped native `aarch64` Rust binary (`capstan-stream`), portrait UI (`capstan-stream-ui`), systemd user service, and desktop entry.")
+          print("- `SHA256SUMS` — SHA-256 checksum for verifying the archive.")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          asset="dist/capstan-stream-${TAG}-linux-aarch64.tar.gz"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${asset}" dist/SHA256SUMS --clobber
+          else
+            args=(
+              "${TAG}"
+              "${asset}"
+              dist/SHA256SUMS
+              --title "capstan-stream ${VERSION}"
+              --notes-file dist/NOTES.md
+              --target "${GITHUB_SHA}"
+            )
+            if [ "${PRERELEASE}" = "true" ]; then
+              args+=(--prerelease)
+            else
+              args+=(--latest)
+            fi
+            gh release create "${args[@]}"
+          fi

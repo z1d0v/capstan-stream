@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Streaming
+Comment=Bit-perfect Hi-Res streaming music player for Capstan (TIDAL & Qobuz)
+Exec=/usr/bin/capstan-stream-ui
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=org.capstan.StreamUI

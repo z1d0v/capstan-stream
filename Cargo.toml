@@ -1,0 +1,37 @@
+[package]
+name = "capstan-stream"
+version = "0.8.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Native bit-perfect Hi-Res streaming audio engine (TIDAL & Qobuz) for Capstan on the Sony NW-WM1AM2/WM1ZM2"
+repository = "https://github.com/z1d0v/capstan-stream"
+readme = "README.md"
+keywords = ["audio", "alsa", "tidal", "qobuz", "streaming"]
+categories = ["multimedia::audio", "command-line-utilities"]
+
+[[bin]]
+name = "capstan-stream"
+path = "src/main.rs"
+
+[dependencies]
+alsa = "0.9"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.2"
+md-5 = "0.10"
+quick-xml = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "isomp4", "aac", "ogg", "vorbis", "mp3", "pcm", "wav"] }
+thiserror = "2"
+toml = "0.8"
+ureq = { version = "2", default-features = false, features = ["json", "tls", "native-certs"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

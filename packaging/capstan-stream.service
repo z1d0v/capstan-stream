@@ -1,0 +1,17 @@
+# capstan-stream user daemon. Not enabled by the package: `systemctl --user enable --now capstan-stream` once
+# your own TIDAL/Qobuz credentials are in ~/.config/capstan-stream (see README). Starting it plays nothing.
+[Unit]
+Description=Capstan streaming daemon (TIDAL / Qobuz)
+After=mpd.service
+
+[Service]
+Type=simple
+# --output auto follows MPD's live output (capstan-dsp while an effect is on, else bit-perfect to the DAC).
+ExecStart=/usr/bin/capstan-stream daemon --output auto --device hw:imxaudiocxd3778,0
+# After any exit (stop, crash, kill): drop our playback.d entry if stale and mark stream.json idle.
+ExecStopPost=/usr/bin/capstan-stream cleanup
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

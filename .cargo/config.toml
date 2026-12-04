@@ -1,0 +1,4 @@
+# Cross-build for Capstan on NW-WM1AM2 / NW-WM1ZM2 (Arch Linux ARM aarch64, glibc 2.43) from a Debian box with gcc-aarch64-linux-gnu
+# and libasound2-dev:arm64. Only used with --target aarch64-unknown-linux-gnu.
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"

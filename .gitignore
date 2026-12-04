@@ -1,0 +1,17 @@
+/target/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+*.pkg.tar*
+packaging/src/
+packaging/pkg/
+*.swp
+*.swo
+.DS_Store
+tidal-session.json
+tidal.toml
+qobuz.toml
+spotify.toml
+/packaging/out/
+/.cargo/registry/

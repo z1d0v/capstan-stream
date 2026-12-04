@@ -1,0 +1,73 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+#
+# capstan-stream is its own package (own repo, version and user service). Core Capstan packages do not depend on
+# it and contain no streaming code; it uses two generic Capstan interfaces when present:
+#   - /run/capstan/playback.d/ (capstan-sys >= 0.6.0-9.4): its entry holds off auto-suspend while it plays;
+#   - MPD's protocol: it pauses a playing MPD and waits for the DAC to close before opening it (EBUSY-safe);
+#   - /run/capstan/audio.sock (capstan-audio >= 0.7.0-5, group audio): `{"cmd":"wake"}` right before opening the
+#     DAC, so idle standby never eats a stream's first ~0.3 s. Best-effort (1.5 s cap; no daemon = open as before).
+# No credentials ship in this package: TIDAL client id/secret and Qobuz app_id/app_secret are user-supplied
+# (~/.config/capstan-stream, 0600) and never part of the repo or a package.
+#
+# Build: native `makepkg` on the player/an aarch64 Arch box, or cross from x86_64 with build-aarch64.sh
+# (sets CAPSTAN_PREBUILT to the cross-built binary; build() then only checks it exists).
+pkgname=capstan-stream
+pkgver=0.8.0
+pkgrel=13
+pkgdesc="Capstan streaming daemon and CLI (TIDAL & Qobuz, bit-perfect) for the Sony NW-WM1AM2/WM1ZM2"
+arch=('aarch64' 'x86_64')
+url="https://github.com/z1d0v/capstan-stream"
+license=('MIT')
+depends=('alsa-lib' 'ca-certificates' 'gcc-libs' 'glibc' 'python')
+optdepends=(
+  'capstan-ui: >= 0.8.0-9 live Capstan theme, top-zone shade pull, and bottom swipe-up to Home'
+  'capstan-audio: >= 0.7.0-5 wakes the DAC from idle standby before a stream opens it (audio.sock)'
+  'capstan-sys: >= 0.6.0-9.4 holds off auto-suspend while streaming (generic playback.d hook)'
+  'capstan-dsp: stream through the Capstan DSP chain while an effect is on; >= 0.7.0-2 for DSEE on streams'
+  'mpd: DAC handoff with the local player'
+  'gtk3: standalone portrait streaming UI (capstan-stream-ui, preferred on Capstan)'
+  'python-gobject: standalone portrait streaming UI (capstan-stream-ui)'
+  'python-cairo: standalone portrait streaming UI (capstan-stream-ui)'
+)
+makedepends=('cargo')
+checkdepends=('python')
+options=('!debug' '!lto')
+source=()
+sha256sums=()
+
+_bin() {
+  if [[ -n "${CAPSTAN_PREBUILT:-}" ]]; then echo "$CAPSTAN_PREBUILT"; else echo "$startdir/../target/release/capstan-stream"; fi
+}
+
+build() {
+  cd "$startdir/.."
+  if [[ -n "${CAPSTAN_PREBUILT:-}" ]]; then
+    [[ -x "$CAPSTAN_PREBUILT" ]] || { echo "CAPSTAN_PREBUILT not executable: $CAPSTAN_PREBUILT" >&2; return 1; }
+  else
+    cargo build --release --locked
+  fi
+}
+
+check() {
+  cd "$startdir/.."
+  if [[ -z "${CAPSTAN_PREBUILT:-}" ]]; then cargo test --locked; fi
+  python3 -m unittest discover -s ui/tests
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "$(_bin)" "$pkgdir/usr/bin/capstan-stream"
+  install -Dm644 packaging/capstan-stream.service "$pkgdir/usr/lib/systemd/user/capstan-stream.service"
+  install -Dm644 packaging/capstan-stream-ui.desktop "$pkgdir/usr/share/applications/capstan-stream-ui.desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 docs/INTEGRATION.md "$pkgdir/usr/share/doc/$pkgname/INTEGRATION.md"
+  install -dm755 "$pkgdir/usr/lib/capstan-stream-ui/capstan_stream_ui"
+  for f in __init__.py client.py theme.py state.py render.py app.py; do
+    install -Dm644 "ui/capstan_stream_ui/$f" "$pkgdir/usr/lib/capstan-stream-ui/capstan_stream_ui/$f"
+  done
+  install -Dm755 ui/capstan-stream-ui "$pkgdir/usr/lib/capstan-stream-ui/capstan-stream-ui"
+  install -dm755 "$pkgdir/usr/bin"
+  ln -sf /usr/lib/capstan-stream-ui/capstan-stream-ui "$pkgdir/usr/bin/capstan-stream-ui"
+}
