@@ -148,7 +148,14 @@ def current_palette() -> Palette:
         else (0.115, 0.125, 0.152)
     )
     player_navbar = _theme_layout_bool("player_navbar", frames)
-    mini_margin = _theme_layout_float("mini_margin", 0.0 if frames else 16.0)
+    default_mini_margin = 8.0
+    try:
+        from capstan_ui import template as _ctemplate  # type: ignore[import-not-found]
+
+        default_mini_margin = float(getattr(_ctemplate, "MINI_MARGIN", 8.0))
+    except Exception:  # noqa: BLE001
+        default_mini_margin = 0.0 if frames else 8.0
+    mini_margin = _theme_layout_float("mini_margin", default_mini_margin)
 
     margin = float(getattr(_cs, "MARGIN", 12.0)) if _cs is not None else 12.0
     panel_pad = 30.0
@@ -461,6 +468,49 @@ def osk_show(visible: bool) -> None:
             osk.hide()
     except Exception:  # noqa: BLE001
         pass
+
+
+def open_player_view(view: str = "sound") -> bool:
+    """Open one of capstan-player-ui's native DSP/Sound views ('sound', 'eq', 'phase', 'vinyl')."""
+    try:
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.mpris.MediaPlayer2.capstan",
+            "/org/mpris/MediaPlayer2",
+            "org.capstan.Player",
+            "OpenView",
+            GLib.Variant("(s)", (str(view or "sound"),)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def spectrum_module() -> tuple[Any, Any]:
+    """Return `(capstan_player_ui.spectrum, capstan_player_ui.spectrum_styles)` if installed."""
+    try:
+        from capstan_player_ui import spectrum as _sp  # type: ignore[import-not-found]
+        from capstan_player_ui import spectrum_styles as _ss  # type: ignore[import-not-found]
+
+        return _sp, _ss
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def spectrum_available() -> bool:
+    sp, _ss = spectrum_module()
+    if sp is None:
+        return False
+    try:
+        return bool(sp.available())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def open_streaming_settings() -> bool:

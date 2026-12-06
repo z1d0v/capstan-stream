@@ -40,7 +40,7 @@ except Exception:  # noqa: BLE001
     _tab_icons = None
 
 from .client import ServiceAccount
-from .state import BROWSE_SECTIONS, QUALITIES, SEARCH_MODES, SERVICES, TABS, HitBox, StreamUIState
+from .state import BROWSE_SECTIONS, PLAYER_PAGES, QUALITIES, SEARCH_MODES, SERVICES, TABS, HitBox, StreamUIState
 from . import theme as _theme
 from .theme import (
     Palette,
@@ -48,12 +48,13 @@ from .theme import (
     draw_home_indicator,
     draw_round_rect,
     draw_text,
-    draw_thin_bar,
     fit_no_ellipsis,
     home_indicator_y,
     paint_slider_knob,
     paint_theme_icon,
     set_source,
+    spectrum_available,
+    spectrum_module,
 )
 
 _MEASURE_SURF: cairo.ImageSurface | None = None
@@ -116,10 +117,17 @@ DOCK_Y = H - DOCK_H
 MINI_H = 128.0
 EDGE_BAND = 28.0
 OSK_H = 416.0
+STATUS_CLEAR_Y = 72.0  # clean breathing room below Capstan's 56 px status bar
+PLAYER_ROW_Y = 104.0   # matches capstan_player_ui.layout.ROW_Y (TITLE_Y 38 + PAGE_CONTENT_DY 66)
 PREV_X = 210.0
 PLAY_X = 360.0
 NEXT_X = 510.0
 PLAY_R = 46.0
+
+
+def _header_y(pal: Palette) -> float:
+    """Top Y for page titles, guaranteed clear of the 56 px status bar on fullscreen."""
+    return max(float(pal.title_y), STATUS_CLEAR_Y)
 
 
 def dock_metrics(pal: Palette | None = None) -> tuple[float, float, float, float]:
@@ -152,10 +160,10 @@ def mini_metrics(pal: Palette | None = None) -> tuple[float, float, float, float
     """Return `(x, y, w, h)` of the floating mini-player matching capstan-player-ui."""
     p = pal or current_palette()
     dock_y, _dh, _pt, _lh = dock_metrics(p)
-    inset = 10.0
+    inset = 10.0 if p.frames else 14.0
     title_h = max(float(measure_text("Ag", p.title_size, 600)[1]), float(p.title_size))
     body_h = max(float(measure_text("Ag", p.body_size, 400)[1]), float(p.body_size))
-    mh = float(max(128, int(round(inset + 6.0 + title_h + 8.0 + body_h + 16.0 + 24.0))))
+    mh = float(max(132, int(round(inset + 6.0 + title_h + 8.0 + body_h + 18.0 + 24.0))))
     gap = float(p.mini_margin) if p.mini_margin > 0 else 16.0
     if p.mini_margin > 0:
         return (float(p.mini_margin), dock_y - gap - mh, W - 2.0 * float(p.mini_margin), mh)
@@ -170,25 +178,28 @@ def player_stack_metrics(st: StreamUIState, pal: Palette | None = None) -> dict[
     bottom = min(H - EDGE_BAND, home_indicator_y() - float(p.space_s)) if full else dock_y
     body_h = max(float(measure_text("Ag", p.body_size, 400)[1]), float(p.body_size))
     title_h = max(float(measure_text("Ag", p.stage_title_size, p.content_weight)[1]), float(p.stage_title_size))
-    strip_h = max(40.0, body_h + 12.0)
-    strip_top = bottom - 8.0 - strip_h
+    strip_h = max(36.0, body_h + 10.0)
+    strip_top = bottom - 6.0 - strip_h
     transport_y = strip_top - (PLAY_R + float(p.space_m))
     seek_y = transport_y - 96.0
-    time_y = seek_y + 16.0
-    text_block_h = title_h + 8.0 + body_h + 4.0 + body_h
-    text_y = seek_y - 34.0 - text_block_h
-    fmt_y = float(p.title_y) + (56.0 if not full else 12.0)
-    fmt_h = max(36.0, body_h + 12.0)
-    cover_top = fmt_y + fmt_h + 18.0
-    cover_avail = max(180.0, text_y - 24.0 - cover_top)
-    cover_size = min(INNER_W, 540.0, cover_avail)
+    time_y = seek_y + 18.0
+    dots_y = seek_y - 44.0
+    text_block_h = title_h + 6.0 + body_h + 4.0 + body_h
+    fmt_y = PLAYER_ROW_Y if full else (_header_y(p) + 54.0)
+    fmt_h = max(32.0, body_h + 8.0)
+    cover_top = fmt_y + fmt_h + float(p.space_m) + 4.0
+    gap = float(p.space_m)
+    cover_avail = max(180.0, dots_y - 22.0 - gap - text_block_h - gap - cover_top)
+    cover_size = min(INNER_W, cover_avail)
     cover_y = cover_top + max(0.0, (cover_avail - cover_size) / 2.0)
+    text_y = cover_y + cover_size + gap + 4.0
     return {
         "bottom": bottom,
         "strip_top": strip_top,
         "transport_y": transport_y,
         "seek_y": seek_y,
         "time_y": time_y,
+        "dots_y": dots_y,
         "text_y": text_y,
         "title_h": title_h,
         "body_h": body_h,
@@ -568,10 +579,11 @@ def _draw_panel_frame(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
     cr.stroke()
 
 
-def _draw_player_down(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
-    """Top-left collapse chevron (matches capstan-player-ui's draw_player_down)."""
+def _draw_player_down(cr: cairo.Context, st: StreamUIState, pal: Palette, cy: float | None = None) -> None:
+    """Top-left collapse chevron (aligned cleanly below status bar on PLAYER_ROW_Y)."""
     s = 28.0
-    cy = float(pal.title_y) + s * 0.7
+    if cy is None:
+        cy = PLAYER_ROW_Y + 18.0
     cx = LEFT + s / 2.0
     cr.save()
     cr.new_path()
@@ -585,6 +597,24 @@ def _draw_player_down(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
     cr.stroke()
     cr.restore()
     st.hits.append(HitBox("player:collapse", LEFT - 20.0, cy - 36.0, 96.0, 72.0))
+
+
+def _draw_player_queue_btn(cr: cairo.Context, st: StreamUIState, pal: Palette, cy: float) -> None:
+    """Subtle top-right queue list icon balanced symmetrically opposite the collapse chevron."""
+    s = st.status or {}
+    if not (s.get("active") and int(s.get("queue_len") or 0) > 0):
+        return
+    cx = RIGHT - 16.0
+    cr.save()
+    set_source(cr, pal.muted)
+    cr.set_line_width(2.2)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    for dy, w in ((-8.0, 22.0), (0.0, 22.0), (8.0, 15.0)):
+        cr.move_to(cx - 11.0, cy + dy)
+        cr.line_to(cx - 11.0 + w, cy + dy)
+    cr.stroke()
+    cr.restore()
+    st.hits.append(HitBox("queue:open", RIGHT - 64.0, cy - 36.0, 84.0, 72.0))
 
 
 def _draw_pulse_dot(cr: cairo.Context, st: StreamUIState, cx: float, cy: float, pal: Palette) -> None:
@@ -601,7 +631,7 @@ def _draw_pulse_dot(cr: cairo.Context, st: StreamUIState, cx: float, cy: float, 
 
 def _draw_header(cr: cairo.Context, st: StreamUIState, title: str, pal: Palette, badge: str = "") -> None:
     _draw_panel_frame(cr, st, pal)
-    title_y = float(pal.title_y)
+    title_y = _header_y(pal)
     bsz = max(16, int(pal.small_size))
     badge_w = (text_extents(cr, badge, bsz, 600)[0] + 28.0) if badge else 0.0
     max_title_w = INNER_W - (badge_w + 20.0 if badge else 24.0)
@@ -689,8 +719,8 @@ def _draw_mini_player(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
         return
     s = st.status or {}
     mx, my, mw, mh = mini_metrics(pal)
-    inset = 10.0
-    cover_r = min(10.0, pal.radius_small)
+    inset = 10.0 if pal.frames else 14.0
+    cover_r = min(12.0, pal.radius_small)
     bar_r = cover_r + inset
 
     if pal.frames:
@@ -705,7 +735,7 @@ def _draw_mini_player(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
         set_source(cr, pal.group_fill)
         cr.fill()
 
-    # Concentric square cover thumbnail
+    # Concentric square cover thumbnail (matches capstan-player-ui's _mini_player)
     art_s = max(48.0, mh - inset * 2.0)
     tx = mx + inset
     ty = my + inset
@@ -725,11 +755,14 @@ def _draw_mini_player(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
         set_source(cr, pal.bar)
         cr.fill()
 
-    # Title + Artist / Service + Progress bar + Elapsed/Total (matching capstan-player-ui)
+    # Title + Artist/Service + 2 px progress bar + T.body time + aligned Play/Pause button
     text_x = tx + art_s + 16.0
-    icon_x = (mx + mw - inset - 24.0) if not pal.frames else (mx + mw - 40.0)
+    icon_x = (mx + mw - inset - 14.0) if not pal.frames else (mx + mw - 40.0)
     btn_hit_w = 88.0
-    max_title_w = max(80.0, icon_x - text_x - 30.0)
+    ref_w = text_extents(cr, "9:08", pal.body_size, 400)[0]
+    btn_x = (icon_x - 18.0) - ref_w / 2.0
+    max_title_w = max(80.0, icon_x - text_x - 20.0)
+    max_sub_w = max(80.0, min(max_title_w, btn_x - 28.0 - text_x))
 
     title = fit_no_ellipsis(
         str(s.get("title") or s.get("track_id") or "streaming"),
@@ -737,45 +770,45 @@ def _draw_mini_player(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
         max_title_w,
     )
     _, title_h = text_extents(cr, title, pal.title_size, 600)
-    draw_text(cr, text_x, my + inset + 4.0, title, pal.title_size, pal.fg, weight=600)
+    draw_text(cr, text_x, my + inset + 6.0, title, pal.title_size, pal.fg, weight=600)
 
     svc = str(s.get("service_label") or "").strip()
     artist = str(s.get("artist") or "").strip()
     sub_raw = f"{artist}  ·  {svc}" if (artist and svc) else (artist or svc)
-    sub = fit_no_ellipsis(sub_raw, lambda t: text_extents(cr, t, pal.body_size, 400)[0], max_title_w)
+    sub = fit_no_ellipsis(sub_raw, lambda t: text_extents(cr, t, pal.body_size, 400)[0], max_sub_w)
     if sub:
-        draw_text(cr, text_x, my + inset + 6.0 + title_h + 4.0, sub, pal.body_size, pal.muted)
+        draw_text(cr, text_x, my + inset + 6.0 + title_h + 6.0, sub, pal.body_size, pal.muted)
 
     dur = float(s.get("duration_s") or 0.0)
     el = float(s.get("elapsed_s") or 0.0)
     tm = f"{_fmt_time(el)} / {_fmt_time(dur)}"
-    tw, th = text_extents(cr, tm, pal.small_size, 400)
-    bar_w = max(40.0, (mx + mw - inset) - text_x - tw - 14.0)
-    by = my + mh - 20.0
+    tw, th = text_extents(cr, tm, pal.body_size, 400)
+    bar_w = max(40.0, icon_x - text_x - tw - 28.0)
+    by = my + mh - 22.0
     set_source(cr, pal.bar)
-    cr.rectangle(text_x, by, bar_w, 2.5)
+    cr.rectangle(text_x, by, bar_w, 2.0)
     cr.fill()
     if dur > 0.0:
         pct = max(0.0, min(1.0, el / dur))
         set_source(cr, pal.gold)
-        cr.rectangle(text_x, by, max(2.0, bar_w * pct), 2.5)
+        cr.rectangle(text_x, by, max(1.0, bar_w * pct), 2.0)
         cr.fill()
-    draw_text(cr, text_x + bar_w + 12.0, by - th * 0.55, tm, pal.small_size, pal.muted)
+    draw_text(cr, text_x + bar_w + 12.0, by - th * 0.52, tm, pal.body_size, pal.muted)
 
-    # Play / Pause button on right
+    # Play / Pause button vertically centered on the bar (matching capstan-player-ui)
     is_playing = s.get("state") in ("playing", "buffering")
     name = "pause" if is_playing else "play"
-    cy = my + mh * 0.44
-    if not paint_theme_icon(cr, name, icon_x, cy, 28.0, pal.gold, fit="ink", nudge=(0.08 if name == "play" else 0.0)):
+    cy = my + mh / 2.0
+    if not paint_theme_icon(cr, name, btn_x, cy, 28.0, pal.gold, fit="ink", nudge=(0.08 if name == "play" else 0.0)):
         set_source(cr, pal.gold)
         if is_playing:
-            cr.rectangle(icon_x - 9.0, cy - 12.0, 6.0, 24.0)
-            cr.rectangle(icon_x + 3.0, cy - 12.0, 6.0, 24.0)
+            cr.rectangle(btn_x - 9.0, cy - 12.0, 6.0, 24.0)
+            cr.rectangle(btn_x + 3.0, cy - 12.0, 6.0, 24.0)
             cr.fill()
         else:
-            cr.move_to(icon_x - 8.0, cy - 13.0)
-            cr.line_to(icon_x + 13.0, cy)
-            cr.line_to(icon_x - 8.0, cy + 13.0)
+            cr.move_to(btn_x - 8.0, cy - 13.0)
+            cr.line_to(btn_x + 13.0, cy)
+            cr.line_to(btn_x - 8.0, cy + 13.0)
             cr.close_path()
             cr.fill()
 
@@ -871,14 +904,6 @@ def _draw_transport_icons(cr: cairo.Context, st: StreamUIState, pal: Palette, cy
     st.hits.append(HitBox("prev", PREV_X - 46.0, cy - 46.0, 92.0, 92.0))
     st.hits.append(HitBox("next", NEXT_X - 46.0, cy - 46.0, 92.0, 92.0))
 
-    # Subtle stop / release DAC button on far right when active
-    if active:
-        sx = RIGHT - 28.0
-        set_source(cr, pal.muted, 0.85)
-        cr.rectangle(sx - 8.0, cy - 8.0, 16.0, 16.0)
-        cr.fill()
-        st.hits.append(HitBox("stop", sx - 32.0, cy - 32.0, 64.0, 64.0))
-
 
 def _draw_note_banner(cr: cairo.Context, note: str, y: float, pal: Palette) -> float:
     """Draw a status/error note banner at y and return the reserved list top_y below it."""
@@ -909,13 +934,21 @@ def _queue_service_badge(st: StreamUIState) -> str:
 def _draw_queue_view(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
     dock_y, _dh, _pt, _lh = dock_metrics(pal)
     _draw_header(cr, st, "queue", pal, badge=_queue_service_badge(st))
-    sub_y = float(pal.title_y) + 64.0
-    draw_text(cr, LEFT, sub_y, "← player", pal.body_size, pal.gold_text)
+    sub_y = _header_y(pal) + 58.0
+    draw_text(cr, LEFT, sub_y, "← Player", pal.body_size, pal.gold_text)
     st.hits.append(HitBox("queue:close", LEFT - 8.0, sub_y - 12.0, 220.0, 56.0))
+    rx = RIGHT
     if st.queue_tracks:
-        clw, _ = text_extents(cr, "clear", pal.body_size, 500)
-        draw_text(cr, RIGHT - clw, sub_y, "clear", pal.body_size, pal.gold_text, weight=500)
-        st.hits.append(HitBox("queue:clear", RIGHT - max(clw + 24.0, 96.0), sub_y - 12.0, max(clw + 32.0, 104.0), 56.0))
+        clw, _ = text_extents(cr, "Clear", pal.body_size, 500)
+        rx -= clw
+        draw_text(cr, rx, sub_y, "Clear", pal.body_size, pal.gold_text, weight=500)
+        st.hits.append(HitBox("queue:clear", rx - 16.0, sub_y - 12.0, max(clw + 32.0, 96.0), 56.0))
+        rx -= 28.0
+    if (st.status or {}).get("active"):
+        stw, _ = text_extents(cr, "Stop", pal.body_size, 500)
+        rx -= stw
+        draw_text(cr, rx, sub_y, "Stop", pal.body_size, pal.muted, weight=500)
+        st.hits.append(HitBox("stop", rx - 16.0, sub_y - 12.0, max(stw + 32.0, 88.0), 56.0))
     _, body_h = text_extents(cr, "Ag", pal.body_size, 400)
     list_top = sub_y + max(48.0, body_h + 20.0)
     if not st.queue_tracks:
@@ -938,24 +971,100 @@ def _draw_queue_view(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
     )
 
 
+def _draw_player_dots(cr: cairo.Context, st: StreamUIState, pal: Palette, cy: float) -> None:
+    """Pagination dots between metadata and seek bar (matches capstan-player-ui _dots)."""
+    if not (bool((st.status or {}).get("active")) and spectrum_available()):
+        return
+    pages = PLAYER_PAGES
+    gap = 28.0
+    r = 5.5
+    x0 = LEFT + (INNER_W - (len(pages) - 1) * gap) / 2.0
+    cur_page = st.player_page if st.player_page in pages else "cover"
+    for i, pg in enumerate(pages):
+        cx = x0 + i * gap
+        cr.new_path()
+        if pg == cur_page:
+            set_source(cr, pal.gold)
+            cr.arc(cx, cy, r, 0.0, 2.0 * math.pi)
+            cr.fill()
+        else:
+            set_source(cr, pal.border)
+            cr.set_line_width(1.6)
+            cr.arc(cx, cy, r - 1.0, 0.0, 2.0 * math.pi)
+            cr.stroke()
+        st.hits.append(HitBox(f"player:page:{pg}", cx - 18.0, cy - 22.0, 36.0, 44.0))
+
+
+def _draw_player_spectrum(cr: cairo.Context, bx: float, by: float, box_size: float, pal: Palette) -> bool:
+    """Render live 12-band spectrum / waveform via capstan-player-ui's shared spectrum engine."""
+    sp, ss = spectrum_module()
+    if sp is None:
+        return False
+    try:
+        if not sp.available():
+            return False
+        style_obj = ss.active() if ss is not None else None
+        if style_obj is not None:
+            cr.save()
+            cr.rectangle(bx, by, box_size, box_size)
+            cr.clip()
+            cr.translate(bx, by)
+            sx = box_size / float(W)
+            sy = box_size / float(H)
+            scale = min(sx, sy)
+            cr.scale(scale, scale)
+
+            def _style_text(c: Any, tx: float, ty: float, text: str, size: int, color: Any, weight: int = 400) -> None:
+                draw_text(c, tx, ty, text, size, color, weight=weight)
+
+            style_obj.draw(cr, sp.FEED.model, _style_text, ss.colors(None))
+            cr.restore()
+            return True
+
+        label_h = max(24.0, float(pal.small_size) + 6.0)
+        box = (bx, by, box_size, box_size)
+        sp.draw_spectrum(
+            cr,
+            (W, H),
+            sp.FEED.model,
+            clip=box,
+            bar=sp.bar_grey(),
+            accent=sp.high_column_color(),
+            high_label=sp.high_label_color(),
+            dim=pal.muted,
+            bg=None,
+            unavailable=False,
+            frame=box,
+            label_h=label_h,
+            draw_text=lambda c, tx, ty, tw, t, col: draw_text(
+                c, tx + (tw - text_extents(c, t, max(14, pal.small_size - 4), 400)[0]) / 2.0, ty, t, max(14, pal.small_size - 4), col
+            ),
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _draw_player_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
     if st.queue_open:
         _draw_queue_view(cr, st, pal)
         return
+    m = player_stack_metrics(st, pal)
     full = player_full_screen(st, pal)
+    header_cy = m["fmt_y"] + m["fmt_h"] / 2.0
     if full:
         _draw_panel_frame(cr, st, pal)
-        _draw_player_down(cr, st, pal)
-        _draw_pulse_dot(cr, st, RIGHT - 10.0, float(pal.title_y) + 18.0, pal)
+        _draw_player_down(cr, st, pal, cy=header_cy)
+        _draw_player_queue_btn(cr, st, pal, cy=header_cy)
+        _draw_pulse_dot(cr, st, RIGHT - 44.0, header_cy, pal)
     else:
         _draw_header(cr, st, "streaming", pal)
 
-    m = player_stack_metrics(st, pal)
     s = st.status or {}
     active = bool(s.get("active"))
     svc_label = str(s.get("service_label") or st.service.upper()) if active else st.service.upper()
 
-    # Gold service badge + format line + HR / DSEE / PREVIEW pills centred above cover (matches _stage_info)
+    # Crisp small gold service pill + format text + HR / DSEE / PREVIEW pills (matches capstan-player-ui _stage_info)
     sr = int(s.get("sample_rate") or 0)
     bits = int(s.get("bits") or 0)
     codec = str(s.get("codec") or "").strip()
@@ -967,13 +1076,14 @@ def _draw_player_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
     dsee_on = active and bool(s.get("dsee_active"))
     is_preview = active and "PREVIEW" in quality_str
 
-    bsz = max(14, int(pal.small_size * 0.85))
-    svc_w = text_extents(cr, svc_label, bsz, 600)[0] + 24.0
-    hr_w = (text_extents(cr, "HR", bsz, 600)[0] + 24.0) if hires else 0.0
-    dsee_w = (text_extents(cr, "DSEE", bsz, 600)[0] + 24.0) if dsee_on else 0.0
-    prev_w = (text_extents(cr, "PREVIEW", bsz, 600)[0] + 24.0) if is_preview else 0.0
+    bsz = max(12, int(pal.body_size * 0.6))
+    pill_pad_x, pill_pad_y = 8.0, 3.0
+    svc_w = text_extents(cr, svc_label, bsz, 600)[0] + 2.0 * pill_pad_x
+    hr_w = (text_extents(cr, "HR", bsz, 600)[0] + 2.0 * pill_pad_x) if hires else 0.0
+    dsee_w = (text_extents(cr, "DSEE", bsz, 600)[0] + 2.0 * pill_pad_x) if dsee_on else 0.0
+    prev_w = (text_extents(cr, "PREVIEW", bsz, 600)[0] + 2.0 * pill_pad_x) if is_preview else 0.0
     gap = 10.0
-    side_guard = 100.0 if full else 0.0
+    side_guard = 120.0 if full else 0.0
     avail_fmt = INNER_W - side_guard
     fixed_pills = (
         svc_w
@@ -990,53 +1100,74 @@ def _draw_player_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
     total_w = fixed_pills + (gap + fmt_w if shown_fmt else 0.0)
     cx = LEFT + (INNER_W - total_w) / 2.0
     row_y = m["fmt_y"]
+    _, fmt_line_h = text_extents(cr, "Ag", pal.body_size, 400)
+    _, badge_th = text_extents(cr, svc_label, bsz, 600)
+    badge_h = max(badge_th + 2.0 * pill_pad_y, fmt_line_h * 0.78)
+    badge_y = row_y + (m["fmt_h"] - badge_h) / 2.0
 
-    # Ambient cover glow behind the cover art (matching capstan-player-ui's cover glow)
+    # Stage box (full-width square matching capstan-player-ui's BOX)
     box_size = m["cover_size"]
     bx = (W - box_size) / 2.0
     by = m["cover_y"]
     cover_path = str(s.get("cover_path") or "")
-    surf = _load_cover_surface(cover_path, int(round(box_size))) if active else None
+    show_spec = active and st.player_page == "spectrum" and spectrum_available()
+    surf = _load_cover_surface(cover_path, int(round(box_size))) if (active and not show_spec) else None
     if surf is not None and not pal.frames:
         _paint_cover_glow(cr, bx, by, box_size, _cover_glow_color(cover_path, surf), pal)
 
-    pw, ph = _draw_pill(cr, cx, row_y, svc_label, bsz, pal, active=True, pad_x=12.0, pad_y=5.0)
-    cx += pw
+    def _draw_small_badge(x0: float, label: str, bw: float) -> float:
+        r = max(3.0, min(6.0, pal.radius_small / 4.0))
+        draw_round_rect(cr, x0 + 0.5, badge_y + 0.5, bw - 1.0, badge_h - 1.0, r)
+        set_source(cr, pal.gold)
+        cr.set_line_width(max(1.0, pal.border_thin))
+        cr.stroke()
+        tw_b, th_b = text_extents(cr, label, bsz, 600)
+        draw_text(cr, x0 + (bw - tw_b) / 2.0, badge_y + (badge_h - th_b) / 2.0, label, bsz, pal.gold_text, 600)
+        return bw
+
+    cx += _draw_small_badge(cx, svc_label, svc_w)
     if shown_fmt:
         cx += gap
         _, fh = text_extents(cr, shown_fmt, pal.body_size, 400)
-        draw_text(cr, cx, row_y + (ph - fh) / 2.0, shown_fmt, pal.body_size, pal.gold_text)
+        draw_text(cr, cx, row_y + (m["fmt_h"] - fh) / 2.0, shown_fmt, pal.body_size, pal.gold_text)
         cx += fmt_w
     if hires:
         cx += gap
-        hpw, _ = _draw_pill(cr, cx, row_y, "HR", bsz, pal, active=True, pad_x=12.0, pad_y=5.0)
-        cx += hpw
+        cx += _draw_small_badge(cx, "HR", hr_w)
     if dsee_on:
         cx += gap
-        dpw, _ = _draw_pill(cr, cx, row_y, "DSEE", bsz, pal, active=True, pad_x=12.0, pad_y=5.0)
-        cx += dpw
+        cx += _draw_small_badge(cx, "DSEE", dsee_w)
     if is_preview:
         cx += gap
-        _draw_pill(cr, cx, row_y, "PREVIEW", bsz, pal, active=True, pad_x=12.0, pad_y=5.0)
+        _draw_small_badge(cx, "PREVIEW", prev_w)
 
-    # Large square album cover
-    if surf is not None:
+    # Stage content: Live Spectrum page OR crisp full-width square album cover
+    cover_rad = pal.radius if pal.frames else 0.0
+    if show_spec and _draw_player_spectrum(cr, bx, by, box_size, pal):
+        pass
+    elif surf is not None:
         cr.save()
-        draw_round_rect(cr, bx, by, box_size, box_size, pal.radius)
+        if cover_rad > 0.0:
+            draw_round_rect(cr, bx, by, box_size, box_size, cover_rad)
+        else:
+            cr.rectangle(bx, by, box_size, box_size)
         cr.clip()
         cr.set_source_surface(surf, bx, by)
         cr.paint()
         cr.restore()
         if pal.frames:
-            draw_round_rect(cr, bx + 0.5, by + 0.5, box_size - 1.0, box_size - 1.0, pal.radius)
+            draw_round_rect(cr, bx + 0.5, by + 0.5, box_size - 1.0, box_size - 1.0, cover_rad)
             set_source(cr, pal.border)
             cr.set_line_width(pal.border_thin)
             cr.stroke()
     else:
-        draw_round_rect(cr, bx, by, box_size, box_size, pal.radius)
+        if cover_rad > 0.0:
+            draw_round_rect(cr, bx, by, box_size, box_size, cover_rad)
+        else:
+            cr.rectangle(bx, by, box_size, box_size)
         set_source(cr, pal.group_fill if not pal.frames else pal.tile)
         cr.fill_preserve()
-        set_source(cr, pal.border, 0.55)
+        set_source(cr, pal.border, 0.45)
         cr.set_line_width(pal.border_thin)
         cr.stroke()
         _draw_cover_placeholder_emblem(cr, bx + box_size / 2.0, by + box_size * 0.44, box_size, pal.muted)
@@ -1091,7 +1222,10 @@ def _draw_player_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
         hw, _ = text_extents(cr, hint, pal.body_size, 400)
         draw_text(cr, LEFT + (INNER_W - hw) / 2.0, ty + 20.0, hint, pal.body_size, pal.muted)
 
-    # Progress bar + scrub knob with drag halo + timestamps + tappable queue label
+    # Pagination dots (Cover · Spectrum)
+    _draw_player_dots(cr, st, pal, m["dots_y"])
+
+    # Clean white/FG seek bar + 9 px circular knob + elapsed & -remaining countdown (matches _draw_seek_knob)
     bar_y = m["seek_y"]
     dur = float(s.get("duration_s") or 0.0)
     el = float(s.get("elapsed_s") or 0.0)
@@ -1101,32 +1235,34 @@ def _draw_player_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
     else:
         pct = max(0.0, min(1.0, (el / dur) if dur > 0.0 else 0.0))
         shown_el = el
-    draw_thin_bar(cr, LEFT, bar_y, INNER_W, pct, pal.gold, pal.bar)
+    set_source(cr, pal.bar)
+    cr.rectangle(LEFT, bar_y, INNER_W, 2.0)
+    cr.fill()
     if active and dur > 0.0:
+        fill_col = pal.gold if st.seek_dragging else pal.fg
+        set_source(cr, fill_col)
+        cr.rectangle(LEFT, bar_y, max(1.0, INNER_W * pct), 2.0)
+        cr.fill()
         paint_slider_knob(
             cr,
             LEFT + INNER_W * pct,
-            bar_y + 2.0,
-            radius=7.0,
-            color=pal.gold,
+            bar_y + 1.0,
+            radius=9.0,
+            color=pal.fg,
             dragging=bool(st.seek_dragging),
             halo_color=pal.gold,
         )
         st.hits.append(HitBox("seek", LEFT, bar_y - 24.0, INNER_W, 48.0))
-    draw_text(cr, LEFT, m["time_y"], _fmt_time(shown_el), pal.body_size, pal.muted)
-    rt = _fmt_time(dur)
-    rw, _ = text_extents(cr, rt, pal.body_size, 400)
-    draw_text(cr, RIGHT - rw, m["time_y"], rt, pal.body_size, pal.muted)
+        el_s = _fmt_time(shown_el)
+        rem_s = "-" + _fmt_time(max(0.0, dur - shown_el))
+    else:
+        el_s = "—"
+        rem_s = "—"
+    draw_text(cr, LEFT, m["time_y"], el_s, pal.body_size, pal.muted)
+    rw, _ = text_extents(cr, rem_s, pal.body_size, 400)
+    draw_text(cr, RIGHT - rw, m["time_y"], rem_s, pal.body_size, pal.muted)
 
-    qlen = int(s.get("queue_len") or 0)
-    if active and qlen > 0:
-        qtxt = f"queue  ·  {int(s.get('queue_index') or 0) + 1} / {qlen}" if qlen > 1 else "queue"
-        qw, qh = text_extents(cr, qtxt, pal.body_size, 500)
-        qx = LEFT + (INNER_W - qw) / 2.0
-        draw_text(cr, qx, m["time_y"], qtxt, pal.body_size, pal.gold_text, weight=500)
-        st.hits.append(HitBox("queue:open", qx - 24.0, m["time_y"] - 8.0, qw + 48.0, max(48.0, qh + 20.0)))
-
-    # Transport buttons
+    # Clean symmetrical 3-button transport
     _draw_transport_icons(cr, st, pal, m["transport_y"])
 
     # Status / error banner cleanly above bottom strip
@@ -1484,54 +1620,92 @@ def _draw_pull_cue(cr: cairo.Context, st: StreamUIState, y: float, pal: Palette)
     )
 
 
+def _draw_play_shuffle_bar(
+    cr: cairo.Context,
+    st: StreamUIState,
+    pal: Palette,
+    x: float,
+    y: float,
+    w: float,
+) -> float:
+    """Side-by-side Play (filled accent) and Shuffle (outlined) pill buttons matching capstan-player-ui."""
+    btn_h = 52.0
+    gap = 12.0
+    bw = max(84.0, (w - gap) / 2.0)
+    rad = btn_h / 2.0
+
+    # Play button (gold filled pill, dark text)
+    draw_round_rect(cr, x, y, bw, btn_h, rad)
+    set_source(cr, pal.gold)
+    cr.fill()
+    pw, ph = text_extents(cr, "Play", pal.body_size, 600)
+    draw_text(cr, x + (bw - pw) / 2.0, y + (btn_h - ph) / 2.0, "Play", pal.body_size, pal.bg, 600)
+    st.hits.append(HitBox("browse:playall", x, y, bw, btn_h))
+
+    # Shuffle button (subtle group fill + border)
+    sx = x + bw + gap
+    draw_round_rect(cr, sx + 0.5, y + 0.5, bw - 1.0, btn_h - 1.0, rad)
+    set_source(cr, pal.group_fill if not pal.frames else pal.tile)
+    cr.fill_preserve()
+    set_source(cr, pal.border)
+    cr.set_line_width(max(1.0, pal.border_thin))
+    cr.stroke()
+    sw, sh = text_extents(cr, "Shuffle", pal.body_size, 500)
+    draw_text(cr, sx + (bw - sw) / 2.0, y + (btn_h - sh) / 2.0, "Shuffle", pal.body_size, pal.fg, 500)
+    st.hits.append(HitBox("browse:shuffle", sx, y, bw, btn_h))
+    return btn_h
+
+
 def _draw_library_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
     bottom_y = _content_bottom(st, pal)
     _, body_h = text_extents(cr, "Ag", pal.body_size, 400)
     _, small_h = text_extents(cr, "Ag", pal.small_size, 400)
     _, title_h = text_extents(cr, "Library", pal.title_size, pal.title_weight)
-    sub_top = float(pal.title_y) + max(58.0, title_h + 22.0)
+    hdr_y = _header_y(pal)
+    sub_top = hdr_y + max(56.0, title_h + 20.0)
 
     # Playlist Detail view
     if st.selected_playlist is not None:
         pl_name = str(st.selected_playlist.get("name") or "playlist")
         _draw_header(cr, st, pl_name, pal, badge=st.service.upper())
-        draw_text(cr, LEFT, sub_top, "← playlists", pal.body_size, pal.gold_text)
+        draw_text(cr, LEFT, sub_top, "← Playlists", pal.body_size, pal.gold_text)
         st.hits.append(HitBox("browse:back", LEFT - 8.0, sub_top - 12.0, 240.0, 56.0))
         cnt = len(st.playlist_tracks) or int(st.selected_playlist.get("track_count") or 0)
-        if st.playlist_tracks:
-            play_lbl = "Play all"
-            pw, _ = text_extents(cr, play_lbl, pal.body_size, 600)
-            draw_text(cr, RIGHT - pw, sub_top, play_lbl, pal.body_size, pal.gold_text, weight=600)
-            st.hits.append(HitBox("browse:playall", RIGHT - max(pw + 24.0, 120.0), sub_top - 12.0, max(pw + 32.0, 128.0), 56.0))
-        meta_y = sub_top + max(42.0, body_h + 14.0)
         if cnt:
-            draw_text(cr, LEFT, meta_y, f"{cnt} tracks", pal.small_size, pal.muted)
-            meta_y += max(34.0, small_h + 14.0)
+            ct = f"{cnt} tracks"
+            cw, _ = text_extents(cr, ct, pal.small_size, 400)
+            draw_text(cr, RIGHT - cw, sub_top + (body_h - small_h) / 2.0, ct, pal.small_size, pal.muted)
+        meta_y = sub_top + max(44.0, body_h + 16.0)
+        if st.playlist_tracks:
+            bh = _draw_play_shuffle_bar(cr, st, pal, LEFT, meta_y, INNER_W)
+            meta_y += bh + 18.0
         _draw_pull_cue(cr, st, meta_y, pal)
         top_y = _draw_note_banner(cr, st.note, meta_y, pal)
+        cur_tid = str((st.status or {}).get("track_id") or "") if (st.status or {}).get("active") else ""
+        active_i = next((i for i, tr in enumerate(st.playlist_tracks) if cur_tid and str(tr.get("id") or "") == cur_tid), None)
         _draw_track_rows(
             cr, st, pal, st.playlist_tracks,
             top_y=top_y, bottom_y=bottom_y, scroll_key="library", hit_prefix="pltrack",
-            numbered=True,
+            active_index=active_i, numbered=True,
         )
         return
 
-    # Album Detail view (rich cover + metadata header matching capstan-player-ui)
+    # Album Detail view (rich cover + metadata + Play/Shuffle bar matching capstan-player-ui)
     if st.selected_album is not None:
         alb = st.selected_album
         alb_title = str(alb.get("title") or "album")
         _draw_panel_frame(cr, st, pal)
         back_lbl = "← Search" if st.album_origin_tab == "search" else "← Albums"
-        draw_text(cr, LEFT, float(pal.title_y) + 4.0, back_lbl, pal.body_size, pal.gold_text)
-        st.hits.append(HitBox("browse:back", LEFT - 8.0, float(pal.title_y) - 8.0, 240.0, 56.0))
+        draw_text(cr, LEFT, hdr_y + 4.0, back_lbl, pal.body_size, pal.gold_text)
+        st.hits.append(HitBox("browse:back", LEFT - 8.0, hdr_y - 8.0, 240.0, 56.0))
         svc_u = st.service.upper()
         sw, _ = text_extents(cr, svc_u, pal.small_size, 600)
-        draw_text(cr, RIGHT - sw, float(pal.title_y) + 6.0, svc_u, pal.small_size, pal.gold_text, weight=600)
+        draw_text(cr, RIGHT - sw, hdr_y + 6.0, svc_u, pal.small_size, pal.gold_text, weight=600)
 
         card_y = sub_top
-        art_sz = 156
+        art_sz = 220
         surf = _get_thumb(alb.get("cover_url"), art_sz, st)
-        cr_rad = 0.0 if pal.frames else min(12.0, pal.radius)
+        cr_rad = 0.0 if pal.frames else min(12.0, pal.radius_small)
         if surf is not None:
             cr.save()
             draw_round_rect(cr, LEFT, card_y, art_sz, art_sz, cr_rad)
@@ -1548,7 +1722,7 @@ def _draw_library_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
             cr.stroke()
             _draw_cover_placeholder_emblem(cr, LEFT + art_sz / 2.0, card_y + art_sz / 2.0, float(art_sz), pal.muted)
 
-        tx = LEFT + art_sz + 20.0
+        tx = LEFT + art_sz + 22.0
         max_tw = RIGHT - tx
         shown_t = fit_no_ellipsis(alb_title, lambda s: text_extents(cr, s, pal.title_size, pal.title_weight)[0], max_tw)
         draw_text(cr, tx, card_y + 4.0, shown_t, pal.title_size, pal.fg, weight=pal.title_weight)
@@ -1560,17 +1734,14 @@ def _draw_library_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
                 fit_no_ellipsis(artist, lambda s: text_extents(cr, s, pal.body_size, 400)[0], max_tw),
                 pal.body_size, pal.muted,
             )
+            ay += max(body_h, float(pal.body_size)) + 8.0
         cnt = len(st.album_tracks) or int(alb.get("track_count") or 0)
-        foot_y = card_y + art_sz - max(body_h, float(pal.body_size)) - 2.0
         if cnt:
-            draw_text(cr, tx, foot_y + (body_h - small_h) / 2.0, f"{cnt} tracks", pal.small_size, pal.muted)
+            draw_text(cr, tx, ay, f"{cnt} tracks", pal.small_size, pal.muted)
         if st.album_tracks:
-            play_lbl = "Play all"
-            pw, _ = text_extents(cr, play_lbl, pal.body_size, 600)
-            draw_text(cr, RIGHT - pw, foot_y, play_lbl, pal.body_size, pal.gold_text, weight=600)
-            st.hits.append(HitBox("browse:playall", RIGHT - max(pw + 24.0, 140.0), foot_y - 10.0, max(pw + 32.0, 148.0), 52.0))
+            _draw_play_shuffle_bar(cr, st, pal, tx, card_y + art_sz - 52.0, max_tw)
 
-        div_y = card_y + art_sz + 18.0
+        div_y = card_y + art_sz + 20.0
         set_source(cr, pal.border, 0.45)
         cr.set_line_width(1.0)
         cr.move_to(LEFT, div_y)
@@ -1579,16 +1750,18 @@ def _draw_library_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> Non
         list_start = div_y + 6.0
         _draw_pull_cue(cr, st, list_start, pal)
         top_y = _draw_note_banner(cr, st.note, list_start, pal)
+        cur_tid = str((st.status or {}).get("track_id") or "") if (st.status or {}).get("active") else ""
+        active_i = next((i for i, tr in enumerate(st.album_tracks) if cur_tid and str(tr.get("id") or "") == cur_tid), None)
         _draw_track_rows(
             cr, st, pal, st.album_tracks,
             top_y=top_y, bottom_y=bottom_y, scroll_key="library", hit_prefix="albtrack",
-            numbered=True,
+            active_index=active_i, numbered=True,
         )
         return
 
     # Library Root — clean Capstan typographic header + tabs (zero pill-box clutter!)
     _draw_panel_frame(cr, st, pal)
-    title_y = float(pal.title_y)
+    title_y = hdr_y
     lib_title = _dock_label("library")
     draw_text(cr, LEFT, title_y, lib_title, pal.title_size, pal.fg, weight=pal.title_weight)
     ltw, lth = text_extents(cr, lib_title, pal.title_size, pal.title_weight)
@@ -1721,7 +1894,7 @@ def _draw_search_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None
     _draw_header(cr, st, "search", pal, badge=st.service.upper())
 
     # Search input box + clear (×) + go button
-    box_y = float(pal.title_y) + 64.0
+    box_y = _header_y(pal) + 58.0
     box_h = 68.0
     go_w = 96.0
     in_w = INNER_W - go_w - 12.0
@@ -1820,54 +1993,159 @@ def _normalizer_label(d: dict[str, Any]) -> str:
     return "off"
 
 
-def _draw_sound_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
-    _draw_header(cr, st, "sound", pal, badge=st.service.upper())
-    d = st.dsp or {}
-    dsee_val = "active" if (st.stream_dsee and (st.status or {}).get("dsee_active")) else ("on" if st.stream_dsee else "off")
+def _vinyl_label(d: dict[str, Any]) -> str:
+    v = d.get("vinyl")
+    if isinstance(v, dict):
+        if not v.get("enabled"):
+            return "off"
+        mode = str(v.get("mode") or "standard").strip().lower()
+        return mode or "on"
+    if isinstance(v, str) and v.strip():
+        return v.strip().lower()
+    return "off"
 
-    rows: list[tuple[str, str, str]] = [
-        ("dsee", "DSEE Ultimate (streams)", dsee_val),
+
+def _draw_switch(cr: cairo.Context, x: float, cy: float, on: bool, pal: Palette) -> None:
+    """Pill toggle switch matching capstan_ui.listskin (48x28)."""
+    sw, sh = 48.0, 28.0
+    sy = cy - sh / 2.0
+    draw_round_rect(cr, x, sy, sw, sh, sh / 2.0)
+    set_source(cr, pal.gold if on else pal.bar)
+    cr.fill()
+    kr = sh / 2.0 - 3.0
+    kx = (x + sw - sh / 2.0) if on else (x + sh / 2.0)
+    cr.new_path()
+    set_source(cr, pal.bg if on else pal.fg)
+    cr.arc(kx, cy, kr, 0.0, 2.0 * math.pi)
+    cr.fill()
+
+
+def _draw_sound_tab(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
+    _draw_header(cr, st, "sound adjustment", pal, badge=st.service.upper())
+    d = st.dsp or {}
+    dsee_active = bool(st.stream_dsee and (st.status or {}).get("dsee_active"))
+    dsee_val = "Active" if dsee_active else ("On" if st.stream_dsee else "Off")
+    eq_on = bool((d.get("eq") or {}).get("enabled"))
+    phase_v = str(d.get("phase") or "off")
+    vinyl_v = _vinyl_label(d)
+    norm_v = _normalizer_label(d)
+    rg_v = str((d.get("replaygain") or {}).get("mode") or "off")
+
+    # (key, label, value, is_switch, switch_on)
+    rows: list[tuple[str, str, str, bool, bool]] = [
+        ("dsee", "DSEE Ultimate (streams)", dsee_val, True, bool(st.stream_dsee)),
     ]
     if not d.get("unavailable"):
         rows.extend([
-            ("eq", "equalizer", "on" if (d.get("eq") or {}).get("enabled") else "off"),
-            ("phase", "DC phase linearizer", str(d.get("phase") or "off")),
-            ("normalizer", "dynamic normalizer", _normalizer_label(d)),
-            ("replaygain", "ReplayGain", str((d.get("replaygain") or {}).get("mode") or "off")),
+            ("eq", "Equalizer", "On" if eq_on else "Off", True, eq_on),
+            ("phase", "DC phase linearizer", phase_v.capitalize() if phase_v != "off" else "Off", False, phase_v != "off"),
+            ("vinyl", "Vinyl processor", vinyl_v.capitalize() if vinyl_v != "off" else "Off", False, vinyl_v != "off"),
+            ("normalizer", "Dynamic normalizer", norm_v.capitalize() if norm_v != "off" else "Off", False, norm_v != "off"),
+            ("replaygain", "ReplayGain", rg_v.capitalize() if rg_v != "off" else "Off", False, rg_v != "off"),
         ])
 
     _, body_h = text_extents(cr, "Ag", pal.body_size, 400)
-    y = float(pal.title_y) + 72.0
-    row_h = max(92.0, body_h + 52.0)
-    for key, label, val in rows:
-        active = val != "off"
-        ty = y + (row_h - body_h) / 2.0
-        draw_text(cr, LEFT, ty, label, pal.body_size, pal.fg)
-        vw, _ = text_extents(cr, val, pal.body_size, 600 if active else 400)
-        draw_text(cr, RIGHT - vw, ty, val, pal.body_size, pal.gold_text if active else pal.muted, 600 if active else 400)
-        set_source(cr, pal.border, 0.55)
-        cr.set_line_width(1.0)
-        cr.move_to(LEFT, y + row_h - 1.0)
-        cr.line_to(RIGHT, y + row_h - 1.0)
+    card_x = LEFT if pal.frames else max(16.0, float(pal.mini_margin) * 2.0)
+    card_w = INNER_W if pal.frames else (W - 2.0 * card_x)
+    pad_x = 24.0
+    row_h = max(84.0, body_h + 44.0)
+    card_y = _header_y(pal) + 64.0
+    card_h = row_h * len(rows)
+    card_r = min(22.0, pal.radius)
+
+    if pal.frames:
+        set_source(cr, pal.tile)
+        cr.rectangle(card_x + 0.5, card_y + 0.5, card_w - 1.0, card_h - 1.0)
+        cr.fill_preserve()
+        set_source(cr, pal.border)
+        cr.set_line_width(pal.border_thin)
         cr.stroke()
-        st.hits.append(HitBox(f"dsp:{key}", LEFT, y, INNER_W, row_h))
+    else:
+        draw_round_rect(cr, card_x, card_y, card_w, card_h, card_r)
+        set_source(cr, pal.group_fill)
+        cr.fill()
+
+    y = card_y
+    for i, (key, label, val, is_switch, is_on) in enumerate(rows):
+        ty = y + (row_h - body_h) / 2.0
+        cy = y + row_h / 2.0
+        draw_text(cr, card_x + pad_x, ty, label, pal.body_size, pal.fg)
+        if is_switch:
+            sw_x = card_x + card_w - pad_x - 48.0
+            _draw_switch(cr, sw_x, cy, is_on, pal)
+            if key == "dsee" and dsee_active:
+                vw, _ = text_extents(cr, val, pal.small_size, 600)
+                _, sh = text_extents(cr, val, pal.small_size, 600)
+                draw_text(cr, sw_x - 14.0 - vw, cy - sh / 2.0, val, pal.small_size, pal.gold_text, 600)
+        else:
+            vw, _ = text_extents(cr, val, pal.body_size, 600 if is_on else 400)
+            draw_text(cr, card_x + card_w - pad_x - vw, ty, val, pal.body_size, pal.gold_text if is_on else pal.muted, 600 if is_on else 400)
+        if i < len(rows) - 1:
+            set_source(cr, pal.border, 0.45)
+            cr.set_line_width(1.0)
+            cr.move_to(card_x + pad_x, y + row_h - 0.5)
+            cr.line_to(card_x + card_w - pad_x, y + row_h - 0.5)
+            cr.stroke()
+        st.hits.append(HitBox(f"dsp:{key}", card_x, y, card_w, row_h))
         y += row_h
 
-    if d.get("unavailable"):
+    # Audio status line + optional link to capstan-player-ui's native 10-band EQ & DSP editor
+    y += 22.0
+    any_dsp = bool(st.stream_dsee or eq_on or phase_v != "off" or vinyl_v != "off" or norm_v != "off" or rg_v != "off")
+    status_lbl = "DSP active" if any_dsp else "Bit-perfect"
+    draw_text(cr, card_x + pad_x, y, "Audio status", pal.body_size, pal.muted)
+    sw, _ = text_extents(cr, status_lbl, pal.body_size, 600 if any_dsp else 400)
+    draw_text(cr, card_x + card_w - pad_x - sw, y, status_lbl, pal.body_size, pal.gold_text if any_dsp else pal.fg, 600 if any_dsp else 400)
+    y += max(44.0, body_h + 20.0)
+
+    if not d.get("unavailable"):
+        btn_h = 74.0
+        if not pal.frames:
+            draw_round_rect(cr, card_x, y, card_w, btn_h, card_r)
+            set_source(cr, pal.group_fill)
+            cr.fill()
+        else:
+            set_source(cr, pal.border)
+            cr.rectangle(card_x + 0.5, y + 0.5, card_w - 1.0, btn_h - 1.0)
+            cr.stroke()
+        draw_text(cr, card_x + pad_x, y + (btn_h - body_h) / 2.0, "Equalizer & full DSP controls", pal.body_size, pal.gold_text, 500)
+        cw, _ = text_extents(cr, "›", pal.title_size, 400)
+        _, ch = text_extents(cr, "›", pal.title_size, 400)
+        draw_text(cr, card_x + card_w - pad_x - cw, y + (btn_h - ch) / 2.0 - 2.0, "›", pal.title_size, pal.muted)
+        st.hits.append(HitBox("dsp:open:sound", card_x, y, card_w, btn_h))
+        y += btn_h + 16.0
+    else:
         draw_text(
-            cr, LEFT, y + 20.0,
-            fit_no_ellipsis("EQ and other hardware DSP controls are available on Capstan", lambda s: text_extents(cr, s, pal.small_size, 400)[0], INNER_W),
+            cr, card_x + pad_x, y,
+            fit_no_ellipsis("EQ and other hardware DSP controls are available on Capstan", lambda s: text_extents(cr, s, pal.small_size, 400)[0], card_w - 2.0 * pad_x),
             pal.small_size, pal.muted,
         )
         y += 44.0
 
     if st.note:
         draw_text(
-            cr, LEFT, y + 20.0,
-            fit_no_ellipsis(st.note, lambda s: text_extents(cr, s, pal.body_size, 400)[0], INNER_W),
+            cr, card_x + pad_x, y,
+            fit_no_ellipsis(st.note, lambda s: text_extents(cr, s, pal.body_size, 400)[0], card_w - 2.0 * pad_x),
             pal.body_size, pal.gold_text,
         )
     st.max_scroll["sound"] = 0.0
+
+
+def _draw_pressed_wash(cr: cairo.Context, st: StreamUIState, pal: Palette) -> None:
+    """Subtle theme-aware pressed wash on active touch target (matches capstan-player-ui)."""
+    rect = getattr(st, "pressed_rect", None)
+    rid = getattr(st, "pressed_hit", "")
+    if not rect or not rid or rid == "seek":
+        return
+    px, py, pw, ph = rect
+    if pw <= 1.0 or ph <= 1.0:
+        return
+    cr.save()
+    rad = min(14.0, pal.radius_small, ph / 2.0)
+    draw_round_rect(cr, px, py, pw, ph, rad)
+    set_source(cr, pal.fg, 0.10)
+    cr.fill()
+    cr.restore()
 
 
 def draw(cr: cairo.Context, st: StreamUIState, width: float = W, height: float = H) -> None:
@@ -1896,5 +2174,6 @@ def draw(cr: cairo.Context, st: StreamUIState, width: float = W, height: float =
 
     _draw_mini_player(cr, st, pal)
     _draw_dock(cr, st, pal)
+    _draw_pressed_wash(cr, st, pal)
     draw_home_indicator(cr, pal)
     cr.restore()

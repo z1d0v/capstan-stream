@@ -92,7 +92,8 @@ class TestStreamUiRenderAndInteraction(unittest.TestCase):
         # 1) Player tab (active Hi-Res TIDAL, full-screen stage matching capstan-player-ui)
         render_surface(st)
         rids = {h.rid for h in st.hits}
-        self.assertTrue({"playpause", "prev", "next", "stop", "seek", "queue:open"} <= rids)
+        self.assertTrue({"playpause", "prev", "next", "seek", "queue:open"} <= rids)
+        self.assertNotIn("stop", rids)  # clean 3-button transport; Stop lives in Queue header
         self.assertNotIn("home", rids)  # legacy top-right gold W mark removed
         if R.player_full_screen(st):
             self.assertIn("player:collapse", rids)
@@ -133,17 +134,22 @@ class TestStreamUiRenderAndInteraction(unittest.TestCase):
         st.handle_hit("searchtrack:0")
         self.assertEqual(st.tab, "player")
 
-        # 4) Sound tab
+        # 4) Sound tab (grouped list-skin card with Vinyl + full DSP editor link)
         st.dsp = {
             "eq": {"enabled": True},
             "dsee": {"enabled": False},
             "phase": "a-normal",
+            "vinyl": {"enabled": False},
             "normalizer": {"enabled": False},
             "replaygain": {"mode": "album"},
         }
         st.tab = "sound"
         render_surface(st)
-        self.assertTrue({"dsp:eq", "dsp:dsee", "dsp:phase", "dsp:normalizer", "dsp:replaygain"} <= {h.rid for h in st.hits})
+        sound_rids = {h.rid for h in st.hits}
+        self.assertTrue(
+            {"dsp:eq", "dsp:dsee", "dsp:phase", "dsp:vinyl", "dsp:normalizer", "dsp:replaygain", "dsp:open:sound"}
+            <= sound_rids
+        )
 
     def test_transport_taps_dispatch_to_daemon(self):
         st, client = self._make_state()
@@ -177,12 +183,13 @@ class TestStreamUiRenderAndInteraction(unittest.TestCase):
         client.get_settings.return_value = {"ok": True, "settings": {"dsee": False}}
         client.set_settings.return_value = {"ok": True, "settings": {"dsee": True}}
 
-        # Queue overlay from Player tab
+        # Queue overlay from Player tab (includes Stop + Clear + track rows)
         render_surface(st)
         self.assertIn("queue:open", {h.rid for h in st.hits})
         st.handle_hit("queue:open")
         render_surface(st)
-        self.assertIn("qtrack:0", {h.rid for h in st.hits})
+        q_rids = {h.rid for h in st.hits}
+        self.assertTrue({"qtrack:0", "queue:clear", "stop"} <= q_rids)
         st.handle_hit("qtrack:0")
         client.play_index.assert_called_with(0)
         self.assertFalse(st.queue_open)
@@ -200,8 +207,26 @@ class TestStreamUiRenderAndInteraction(unittest.TestCase):
         self.assertIn("favalbum:0", {h.rid for h in st.hits})
         st.handle_hit("favalbum:0")
         render_surface(st)
-        self.assertIn("albtrack:0", {h.rid for h in st.hits})
-        self.assertIn("browse:playall", {h.rid for h in st.hits})
+        alb_rids = {h.rid for h in st.hits}
+        self.assertIn("albtrack:0", alb_rids)
+        self.assertIn("browse:playall", alb_rids)
+        self.assertIn("browse:shuffle", alb_rids)
+        # Shuffle plays album tracks cleanly
+        st.handle_hit("browse:shuffle")
+        self.assertEqual(st.tab, "player")
+        # Return to library album page for the rest of the browse flow
+        st.set_tab("library")
+        st.handle_hit("bsec:albums")
+        st.handle_hit("favalbum:0")
+        # Tactile press wash renders cleanly without raising
+        st.set_pressed("browse:playall", (290.0, 290.0, 180.0, 52.0))
+        render_surface(st)
+        st.clear_pressed()
+        # Player page pager toggles cover <-> spectrum cleanly
+        self.assertTrue(st.flip_player_page(1))
+        self.assertEqual(st.player_page, "spectrum")
+        self.assertTrue(st.flip_player_page(-1))
+        self.assertEqual(st.player_page, "cover")
 
         # Search albums -> open album -> back returns to Search
         st.set_tab("search")

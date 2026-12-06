@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 use std::io::Write;
+use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
@@ -242,22 +244,22 @@ fn open_route(cfg: &OutputConfig, route: Route, src: &SourceInfo) -> Result<Box<
                     dacwake::wake_before_open(&cfg.device);
                 },
                 || -> Result<Box<dyn AudioSink>> {
-                    if kind == OutputKind::Alsa {
-                        Ok(Box::new(AlsaSink::open(
-                            &cfg.device,
-                            sample_rate,
-                            channels,
-                            token,
-                        )?))
+                    let sink: Box<dyn AudioSink> = if kind == OutputKind::Alsa {
+                        Box::new(AlsaSink::open(&cfg.device, sample_rate, channels, token)?)
                     } else {
-                        Ok(Box::new(CapstanDspSink::open(
+                        Box::new(CapstanDspSink::open(
                             &cfg.dsp_bin,
                             &cfg.device,
                             src,
                             route.dsee,
                             token,
-                        )?))
-                    }
+                        )?)
+                    };
+                    Ok(Box::new(LevelsTapSink::new(
+                        sink,
+                        sample_rate,
+                        default_levels_tap_path(),
+                    )))
                 },
             )
         }
@@ -659,6 +661,122 @@ impl AudioSink for NullSink {
     }
 }
 
+const LEVELS_TAP_RATE: f64 = 44_100.0;
+const LEVELS_TAP_CHUNK: usize = 4096;
+
+/// Path to `capstan-levels`'s optional PCM tap datagram socket (`$XDG_RUNTIME_DIR/capstan-levels.tap`).
+pub fn default_levels_tap_path() -> PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/run/user/1000".into());
+    PathBuf::from(base).join("capstan-levels.tap")
+}
+
+/// Non-blocking PCM side-tap feeding `capstan-levels` (`44.1 kHz s16le` stereo, 4 KiB datagrams).
+/// Never blocks or fails audio playback; when `capstan-levels.tap` is absent, probes at most twice
+/// per second with zero per-write overhead.
+pub struct LevelsTapSink {
+    inner: Box<dyn AudioSink>,
+    tap_path: PathBuf,
+    sock: Option<UnixDatagram>,
+    src_rate: u32,
+    phase: f64,
+    buf: Vec<u8>,
+    tap_active: bool,
+    next_probe: Instant,
+}
+
+impl LevelsTapSink {
+    pub fn new(inner: Box<dyn AudioSink>, src_rate: u32, tap_path: PathBuf) -> Self {
+        let sock = UnixDatagram::unbound()
+            .ok()
+            .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
+        let tap_active = sock.is_some() && tap_path.exists();
+        Self {
+            inner,
+            tap_path,
+            sock,
+            src_rate: src_rate.max(8_000),
+            phase: 0.0,
+            buf: Vec::with_capacity(LEVELS_TAP_CHUNK),
+            tap_active,
+            next_probe: Instant::now() + Duration::from_millis(500),
+        }
+    }
+
+    fn tap_samples(&mut self, samples: &[i32]) {
+        let Some(ref sock) = self.sock else {
+            return;
+        };
+        if !self.tap_active {
+            let now = Instant::now();
+            if now < self.next_probe {
+                return;
+            }
+            self.next_probe = now + Duration::from_millis(500);
+            if !self.tap_path.exists() {
+                return;
+            }
+            self.tap_active = true;
+            self.buf.clear();
+            self.phase = 0.0;
+        }
+
+        let frames = samples.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let step = (self.src_rate as f64) / LEVELS_TAP_RATE;
+        let mut pos = self.phase;
+        while (pos as usize) < frames {
+            let idx = (pos as usize) * 2;
+            let l = (samples[idx] >> 16) as i16;
+            let r = (samples[idx + 1] >> 16) as i16;
+            self.buf.extend_from_slice(&l.to_le_bytes());
+            self.buf.extend_from_slice(&r.to_le_bytes());
+            if self.buf.len() >= LEVELS_TAP_CHUNK {
+                match sock.send_to(&self.buf[..LEVELS_TAP_CHUNK], &self.tap_path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.tap_active = false;
+                        self.next_probe = Instant::now() + Duration::from_millis(500);
+                        self.buf.clear();
+                        return;
+                    }
+                }
+                self.buf.clear();
+            }
+            pos += step;
+        }
+        self.phase = pos - (frames as f64);
+    }
+}
+
+impl AudioSink for LevelsTapSink {
+    fn write_interleaved_s32(&mut self, samples: &[i32]) -> Result<()> {
+        self.inner.write_interleaved_s32(samples)?;
+        self.tap_samples(samples);
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        self.buf.clear();
+        self.inner.drain()
+    }
+
+    fn drop_immediate(&mut self) -> Result<()> {
+        self.buf.clear();
+        self.inner.drop_immediate()
+    }
+
+    fn pause_hold(&mut self) -> bool {
+        self.buf.clear();
+        self.inner.pause_hold()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,5 +1072,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn levels_tap_emits_44k1_s16le_datagrams_and_never_fails_when_closed() {
+        let tap_path = std::env::temp_dir().join(format!(
+            "capstan-levels-tap-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tap_path);
+        let rx = UnixDatagram::bind(&tap_path).expect("bind tap sock");
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+
+        // 88.2 kHz stereo: 2048 input frames decimate 2:1 to 1024 stereo s16 frames = 4096 bytes.
+        let mut sink = LevelsTapSink::new(Box::new(NullSink::default()), 88_200, tap_path.clone());
+        let mut pcm = Vec::with_capacity(2048 * 2);
+        for _ in 0..2048 {
+            pcm.push(0x1234_0000i32);
+            pcm.push(-0x2345_0000i32);
+        }
+        sink.write_interleaved_s32(&pcm).expect("write ok");
+
+        let mut got = vec![0u8; 4096];
+        let n = rx.recv(&mut got).expect("received datagram");
+        assert_eq!(n, 4096);
+        assert_eq!(i16::from_le_bytes([got[0], got[1]]), 0x1234i16);
+        assert_eq!(i16::from_le_bytes([got[2], got[3]]), -0x2345i16);
+
+        // Removing the receiver socket never errors out audio playback.
+        drop(rx);
+        let _ = std::fs::remove_file(&tap_path);
+        sink.write_interleaved_s32(&pcm)
+            .expect("missing tap never fails audio");
     }
 }

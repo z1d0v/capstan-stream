@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -11,9 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from .client import ServiceAccount, StreamClient
-from .theme import open_streaming_settings, osk_show, request_go_home
+from .theme import open_player_view, open_streaming_settings, osk_show, request_go_home
 
 TABS = ("player", "sound", "search", "library")
+PLAYER_PAGES = ("cover", "spectrum")
 SERVICES = ("tidal", "qobuz")
 BROWSE_SECTIONS = ("playlists", "tracks", "albums")
 SEARCH_MODES = ("tracks", "albums")
@@ -21,6 +23,7 @@ QUALITIES = ("hi-res", "lossless", "high")
 PHASE_CYCLE = ("off", "a-low", "a-normal", "a-high", "b-low", "b-normal", "b-high", "c-low", "c-normal", "c-high")
 NORM_CYCLE = ("off", "on", "gentle")
 RG_CYCLE = ("off", "track", "album", "auto")
+VINYL_CYCLE = ("off", "standard", "arm", "turntable", "surface")
 
 
 @dataclass
@@ -74,6 +77,11 @@ class StreamUIState:
     queue_service: str = ""
     queue_tracks: list[dict[str, Any]] = field(default_factory=list)
     queue_index: int = 0
+    # Player sub-page ("cover" | "spectrum") matching capstan-player-ui pager
+    player_page: str = "cover"
+    # Tactile press wash state (set on touch down, cleared on drag/release)
+    pressed_hit: str = ""
+    pressed_rect: tuple[float, float, float, float] | None = None
     # Last non-player tab to return to when collapsing the full-screen player
     last_browse_tab: str = "library"
     # Live seek-bar scrubbing state (matches capstan-player-ui)
@@ -732,6 +740,16 @@ class StreamUIState:
                 now = str((cur.get("replaygain") or {}).get("mode") or "off")
                 nxt = RG_CYCLE[(RG_CYCLE.index(now) + 1) % len(RG_CYCLE)] if now in RG_CYCLE else "track"
                 res = dsp.dsp_replaygain(nxt, runner=self.dsp_runner)
+            elif key == "vinyl":
+                v = cur.get("vinyl")
+                now = str(v.get("mode") if isinstance(v, dict) else (v or "off")).lower()
+                if isinstance(v, dict) and not v.get("enabled"):
+                    now = "off"
+                nxt = VINYL_CYCLE[(VINYL_CYCLE.index(now) + 1) % len(VINYL_CYCLE)] if now in VINYL_CYCLE else "standard"
+                fn = getattr(dsp, "dsp_vinyl", None)
+                if fn is None:
+                    return cur
+                res = fn(nxt, runner=self.dsp_runner)
             else:
                 return cur
             if res.ok and isinstance(res.status, dict) and res.status:
@@ -775,6 +793,42 @@ class StreamUIState:
             return True
         return False
 
+    def set_pressed(self, rid: str, rect: tuple[float, float, float, float] | None) -> None:
+        if rid == self.pressed_hit and rect == self.pressed_rect:
+            return
+        self.pressed_hit = rid
+        self.pressed_rect = rect
+        self._notify()
+
+    def clear_pressed(self) -> None:
+        if not self.pressed_hit and self.pressed_rect is None:
+            return
+        self.pressed_hit = ""
+        self.pressed_rect = None
+        self._notify()
+
+    def set_player_page(self, page: str) -> bool:
+        if page not in PLAYER_PAGES or page == self.player_page:
+            return False
+        self.player_page = page
+        self._notify()
+        return True
+
+    def flip_player_page(self, delta: int) -> bool:
+        idx = PLAYER_PAGES.index(self.player_page) if self.player_page in PLAYER_PAGES else 0
+        nxt = idx + (1 if delta > 0 else -1)
+        if not (0 <= nxt < len(PLAYER_PAGES)):
+            return False
+        self.player_page = PLAYER_PAGES[nxt]
+        self._notify()
+        return True
+
+    def hit_at(self, x: float, y: float) -> HitBox | None:
+        for box in reversed(self.hits):
+            if box.contains(x, y):
+                return box
+        return None
+
     def handle_tap(self, x: float, y: float) -> str:
         for box in reversed(self.hits):
             if box.contains(x, y):
@@ -795,6 +849,9 @@ class StreamUIState:
             return rid
         if rid == "player:collapse":
             self.collapse_player()
+            return rid
+        if rid.startswith("player:page:"):
+            self.set_player_page(rid.split(":", 2)[2])
             return rid
         if rid == "open:settings":
             self._dismiss_osk()
@@ -902,6 +959,12 @@ class StreamUIState:
             if tracks:
                 self.play_track_list(tracks, 0)
             return rid
+        if rid == "browse:shuffle":
+            tracks = list(self.playlist_tracks if self.selected_playlist is not None else self.album_tracks)
+            if tracks:
+                random.shuffle(tracks)
+                self.play_track_list(tracks, 0)
+            return rid
         if rid.startswith("pl:"):
             self.open_playlist(int(rid.split(":", 1)[1]))
             return rid
@@ -955,6 +1018,12 @@ class StreamUIState:
             idx = int(rid.split(":", 1)[1])
             if 0 <= idx < len(self.search_albums):
                 self.open_album(self.search_albums[idx], origin="search")
+            return rid
+        if rid.startswith("dsp:open:"):
+            view = rid.split(":", 2)[2]
+            if not open_player_view(view):
+                self.note = "capstan-player DSP view unavailable"
+                self._notify()
             return rid
         if rid.startswith("dsp:"):
             self.toggle_dsp_item(rid.split(":", 1)[1])

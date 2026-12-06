@@ -139,8 +139,66 @@ class StreamApp(Gtk.Application):
         self._view_sheet_tick: int = 0
         self._player_swipe_up_cand: bool = False
         self._cover_swipe_cand: bool = False
+        self._spectrum_id: int = 0
+        self._spectrum_on: bool = False
         self._tick_count: int = 0
         self._set_opaque: Any = None
+
+    def _sync_spectrum(self) -> None:
+        """Subscribe to capstan-levels ONLY while the live Spectrum page is visible."""
+        sp, _ss = T.spectrum_module()
+        win_vis = bool(self.win is not None and self.win.get_visible()) if self.win is not None else False
+        want = bool(
+            sp is not None
+            and win_vis
+            and self.da is not None
+            and self.st.tab == "player"
+            and not self.st.queue_open
+            and self.st.player_page == "spectrum"
+            and (self.st.status or {}).get("active")
+            and sp.available()
+        )
+        if not want:
+            if getattr(self, "_spectrum_id", 0):
+                try:
+                    GLib.source_remove(self._spectrum_id)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._spectrum_id = 0
+            if getattr(self, "_spectrum_on", False) and sp is not None:
+                try:
+                    sp.FEED.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._spectrum_on = False
+            return
+        if not getattr(self, "_spectrum_on", False) and sp is not None:
+            try:
+                sp.FEED.start()
+                self._spectrum_on = True
+            except Exception:  # noqa: BLE001
+                return
+        if not getattr(self, "_spectrum_id", 0):
+            import time as _time
+
+            last_t = [_time.monotonic()]
+
+            def _spec_tick() -> bool:
+                if not self._spectrum_on or self.da is None:
+                    self._spectrum_id = 0
+                    return False
+                now = _time.monotonic()
+                dt = max(0.001, min(0.2, now - last_t[0]))
+                last_t[0] = now
+                if sp is not None:
+                    try:
+                        sp.FEED.step(dt, now)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.da.queue_draw()
+                return True
+
+            self._spectrum_id = GLib.timeout_add(33, _spec_tick)
 
     def _sync_pulse(self) -> None:
         active = bool(self.st.is_activity_pending() and self.da is not None)
@@ -169,6 +227,7 @@ class StreamApp(Gtk.Application):
 
     def _queue_draw(self) -> None:
         self._sync_pulse()
+        self._sync_spectrum()
         if self.da is not None:
             self.da.queue_draw()
 
@@ -529,9 +588,11 @@ class StreamApp(Gtk.Application):
         self._stop_fling()
         self._stop_home_sheet(restore_opaque=False)
         self._stop_view_sheet()
+        self.st.clear_pressed()
         self.st._dismiss_osk()  # noqa: SLF001
         if self.win is not None:
             self.win.hide()
+        self._sync_spectrum()
         if callable(self._set_opaque):
             self._set_opaque()
         return False
@@ -676,6 +737,11 @@ class StreamApp(Gtk.Application):
                 self._cover_swipe_cand = True
         self._home_sheet_cand = bool(_in_home_zone is not None and _in_home_zone(dy, R.H) and not self.st.search_focused)
         self._view_sheet_cand, self._player_swipe_up_cand = self._view_sheet_candidate(dx, dy)
+        hit = self.st.hit_at(dx, dy)
+        if hit is not None and hit.rid != "seek":
+            self.st.set_pressed(hit.rid, (hit.x, hit.y, hit.w, hit.h))
+        else:
+            self.st.clear_pressed()
         self._shade.press(dx, dy)
         if self._scroller is not None:
             self._scroller.press(dy, self._current_scroll())
@@ -744,6 +810,9 @@ class StreamApp(Gtk.Application):
         dx_total = abs(x - self._press_x) / scale
         if not self._drag_moved and dy_total > 14.0 and dy_total >= dx_total:
             self._drag_moved = True
+            self.st.clear_pressed()
+        elif dx_total > 18.0:
+            self.st.clear_pressed()
         self._drag_last_y = y
         if self._drag_moved:
             # Pull-down-to-refresh on Library root when scrolled to top (matches Library & Settings Wi-Fi).
@@ -768,6 +837,7 @@ class StreamApp(Gtk.Application):
 
     def _on_release_gtk3(self, _w, ev) -> bool:  # noqa: ANN001
         self._pressed = False
+        self.st.clear_pressed()
         dx, dy = self._to_design(float(ev.x), float(ev.y))
         if self.st.seek_dragging:
             frac = max(0.0, min(1.0, (dx - R.LEFT) / R.INNER_W))
@@ -818,11 +888,14 @@ class StreamApp(Gtk.Application):
         _px, py = self._to_design(self._press_x, self._press_y)
         d_dy = dy - py
         d_dx = dx - _px
-        # Horizontal swipe on Player cover art -> Next (left) / Previous (right) track.
+        # Horizontal swipe on Player stage -> flip Cover <-> Spectrum when available, else next/prev track.
         if cover_swipe and abs(d_dx) >= 64.0 and abs(d_dx) > abs(d_dy) * 1.2:
             self._drag_moved = False
             self._stop_fling()
-            self.st.send_transport("next" if d_dx < 0.0 else "prev")
+            if T.spectrum_available():
+                self.st.flip_player_page(1 if d_dx < 0.0 else -1)
+            else:
+                self.st.send_transport("next" if d_dx < 0.0 else "prev")
             self._queue_draw()
             return True
         # Fallback threshold swipe handling (when SheetDrag is unavailable or for Player swipe-up -> Queue).
@@ -852,6 +925,7 @@ class StreamApp(Gtk.Application):
 
     def _on_cancel_gtk3(self, _w, _ev) -> bool:  # noqa: ANN001
         self._pressed = False
+        self.st.clear_pressed()
         self._drag_moved = False
         self._stop_fling()
         if float(getattr(self.st, "pull_overscroll", 0.0)) > 0.0:

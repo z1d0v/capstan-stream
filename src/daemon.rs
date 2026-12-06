@@ -1962,8 +1962,22 @@ fn spawn_signal_handler(shared: Arc<Mutex<DaemonState>>, sock: PathBuf) -> Resul
     Ok(())
 }
 
+/// Stop any active (playing, buffering, or paused) stream when local MPD playback starts.
+/// Returns true if a stream was stopped and persisted.
+fn stop_for_local_mpd(st: &mut DaemonState) -> bool {
+    if !(st.active.is_some() || st.status.active) {
+        return false;
+    }
+    eprintln!("capstan-stream: local playback started (MPD play): stopping the stream");
+    st.stop_active_quiet(false);
+    st.status.error = Some("stopped: local playback started".into());
+    st.persist();
+    true
+}
+
 /// Step aside when local playback starts: wait in MPD `idle player` (no polling, no wakeups) and, if MPD goes to
-/// "play" while capstan-stream holds the DAC, stop streaming and close the device so MPD's open goes through.
+/// "play" while capstan-stream is active (playing, buffering, or paused), stop streaming and clear stream.json so
+/// MPD takes the DAC and the player/mini-player UI switches cleanly back to the local library.
 fn spawn_mpd_watcher(shared: Arc<Mutex<DaemonState>>) {
     let addr = shared
         .lock()
@@ -1993,14 +2007,7 @@ fn spawn_mpd_watcher(shared: Arc<Mutex<DaemonState>>) {
                         continue;
                     }
                     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.active.as_ref().is_some_and(|j| j.ctrl.device_held()) {
-                        eprintln!(
-                            "capstan-stream: local playback started (MPD play): stopping the stream"
-                        );
-                        st.stop_active_quiet(false);
-                        st.status.error = Some("stopped: local playback started".into());
-                        st.persist();
-                    }
+                    stop_for_local_mpd(&mut st);
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -3451,6 +3458,69 @@ mod tests {
         let (cleared, _) = ask(&shared, "{\"cmd\":\"clear_queue\"}\n");
         assert_eq!(cleared["ok"], true);
         assert_eq!(cleared["tracks"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stop_for_local_mpd_stops_paused_and_playing_streams() {
+        let d = test_dir("mpd-handoff");
+        let shared = test_state(&d);
+        {
+            let mut st = shared.lock().unwrap();
+            st.persist_log.clear();
+            // Already idle: no-op
+            assert!(!stop_for_local_mpd(&mut st));
+            assert!(st.persist_log.is_empty());
+
+            // Paused stream (device_held = false, active = true): MUST still stop & clear stream.json
+            let ctrl = PlaybackControl::new();
+            ctrl.pause();
+            assert!(!ctrl.device_held());
+            st.status.active = true;
+            st.status.service = Some(ServiceId::Tidal);
+            st.status.state = PlayState::Paused;
+            st.status.title = Some("Previous Stream Track".into());
+            st.active = Some(ActiveJob {
+                _epoch: 1,
+                ctrl: ctrl.clone(),
+                plan: StreamPlan {
+                    track: TrackMeta {
+                        service: ServiceId::Tidal,
+                        id: "t1".into(),
+                        title: "Previous Stream Track".into(),
+                        artist: "Artist".into(),
+                        album: "Album".into(),
+                        duration_s: 180,
+                        cover_url: None,
+                        quality_tag: None,
+                        track_number: Some(1),
+                    },
+                    source: StreamSource::DirectUrl {
+                        url: "http://127.0.0.1/t1.flac".into(),
+                        mime: "audio/flac".into(),
+                        codec: "flac".into(),
+                    },
+                    quality: "LOSSLESS".into(),
+                    sample_rate_hint: Some(44_100),
+                    bit_depth_hint: Some(16),
+                    replaygain_db: None,
+                    peak: None,
+                },
+            });
+            assert!(stop_for_local_mpd(&mut st));
+            assert_eq!(ctrl.get(), crate::decoder::CTRL_STOP);
+            assert!(!st.status.active);
+            assert_eq!(st.status.state, PlayState::Stopped);
+            assert!(st.active.is_none());
+            assert_eq!(st.persist_log.last(), Some(&(false, PlayState::Stopped)));
+
+            // Buffering / status-only active stream (st.active == None, st.status.active == true)
+            st.status.active = true;
+            st.status.state = PlayState::Buffering;
+            assert!(stop_for_local_mpd(&mut st));
+            assert!(!st.status.active);
+            assert_eq!(st.status.state, PlayState::Stopped);
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }
