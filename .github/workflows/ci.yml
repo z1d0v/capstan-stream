@@ -66,3 +66,22 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-aarch64:
+    name: Build aarch64 binary
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA development libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          strip target/release/capstan-stream || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capstan-stream-aarch64-bin
+          path: target/release/capstan-stream
+          retention-days: 14
