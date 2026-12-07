@@ -673,12 +673,24 @@ pub fn default_levels_tap_path() -> PathBuf {
     PathBuf::from(base).join("capstan-levels.tap")
 }
 
+/// Default hold file written by `capstan-sys` while the panel is off (`capstan_dsp.LEVELS_HOLD`).
+const DEFAULT_LEVELS_HOLD_PATH: &str = "/run/capstan/levels.hold";
+
+fn default_levels_hold_path() -> PathBuf {
+    std::env::var("CAPSTAN_LEVELS_HOLD")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_LEVELS_HOLD_PATH))
+}
+
 /// Non-blocking PCM side-tap feeding `capstan-levels` (`44.1 kHz s16le` stereo, 4 KiB datagrams).
-/// Never blocks or fails audio playback; when `capstan-levels.tap` is absent, probes at most twice
-/// per second with zero per-write overhead.
+/// Never blocks or fails audio playback; when `capstan-levels.tap` is absent or `/run/capstan/levels.hold`
+/// is present (screen off), probes at most twice per second with zero per-write overhead.
 pub struct LevelsTapSink {
     inner: Box<dyn AudioSink>,
     tap_path: PathBuf,
+    hold_path: PathBuf,
     sock: Option<UnixDatagram>,
     src_rate: u32,
     phase: f64,
@@ -689,13 +701,23 @@ pub struct LevelsTapSink {
 
 impl LevelsTapSink {
     pub fn new(inner: Box<dyn AudioSink>, src_rate: u32, tap_path: PathBuf) -> Self {
+        Self::with_hold_path(inner, src_rate, tap_path, default_levels_hold_path())
+    }
+
+    pub fn with_hold_path(
+        inner: Box<dyn AudioSink>,
+        src_rate: u32,
+        tap_path: PathBuf,
+        hold_path: PathBuf,
+    ) -> Self {
         let sock = UnixDatagram::unbound()
             .ok()
             .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
-        let tap_active = sock.is_some() && tap_path.exists();
+        let tap_active = sock.is_some() && !hold_path.exists() && tap_path.exists();
         Self {
             inner,
             tap_path,
+            hold_path,
             sock,
             src_rate: src_rate.max(8_000),
             phase: 0.0,
@@ -709,18 +731,25 @@ impl LevelsTapSink {
         let Some(ref sock) = self.sock else {
             return;
         };
+        let now = Instant::now();
         if !self.tap_active {
-            let now = Instant::now();
             if now < self.next_probe {
                 return;
             }
             self.next_probe = now + Duration::from_millis(500);
-            if !self.tap_path.exists() {
+            if self.hold_path.exists() || !self.tap_path.exists() {
                 return;
             }
             self.tap_active = true;
             self.buf.clear();
             self.phase = 0.0;
+        } else if now >= self.next_probe {
+            self.next_probe = now + Duration::from_millis(500);
+            if self.hold_path.exists() {
+                self.tap_active = false;
+                self.buf.clear();
+                return;
+            }
         }
 
         let frames = samples.len() / 2;
@@ -1105,5 +1134,39 @@ mod tests {
         let _ = std::fs::remove_file(&tap_path);
         sink.write_interleaved_s32(&pcm)
             .expect("missing tap never fails audio");
+    }
+
+    #[test]
+    fn levels_tap_skips_when_hold_file_present() {
+        let tap_path = std::env::temp_dir().join(format!(
+            "capstan-levels-hold-tap-{}.sock",
+            std::process::id()
+        ));
+        let hold_path = std::env::temp_dir().join(format!(
+            "capstan-levels-hold-{}.hold",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tap_path);
+        std::fs::write(&hold_path, "panel off\n").expect("write hold");
+        let rx = UnixDatagram::bind(&tap_path).expect("bind tap sock");
+        rx.set_read_timeout(Some(Duration::from_millis(80)))
+            .expect("timeout");
+
+        let mut sink = LevelsTapSink::with_hold_path(
+            Box::new(NullSink::default()),
+            44_100,
+            tap_path.clone(),
+            hold_path.clone(),
+        );
+        let pcm = vec![0x1000_0000i32; 1024 * 2];
+        sink.write_interleaved_s32(&pcm).expect("write ok");
+        let mut got = vec![0u8; 4096];
+        assert!(
+            rx.recv(&mut got).is_err(),
+            "tap must stay silent while levels.hold is present"
+        );
+
+        let _ = std::fs::remove_file(&hold_path);
+        let _ = std::fs::remove_file(&tap_path);
     }
 }

@@ -23,6 +23,11 @@ use crate::mpd;
 pub const PAUSE_WAIT: Duration = Duration::from_millis(2500);
 pub const STOP_WAIT: Duration = Duration::from_millis(2000);
 pub const POLL: Duration = Duration::from_millis(50);
+/// Settle after the Cortex-M7 LPA substream (`pcm2p`) closes so M7 finishes releasing SAI3 before A53 opens it.
+pub const M7_RELEASE_SETTLE: Duration = Duration::from_millis(200);
+/// ALSA playback devices on the Walkman CXD3778GF card that share the SAI3 bus:
+/// 0 = direct hi-res (`pcm0p`), 2 = Cortex-M7 LPA (`pcm2p`), 3 = FPGA DSD Remaster (`pcm3p`).
+const SAI3_DEVICES: [u32; 3] = [0, 2, 3];
 
 /// `hw:CARD,DEV`, `hw:CARD=x,DEV=n`, `plughw:...` -> (card id or index, device number).
 pub fn parse_hw_device(dev: &str) -> Option<(String, u32)> {
@@ -56,28 +61,59 @@ fn proc_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/proc/asound"))
 }
 
-/// Path of the playback substream status for an ALSA device string, if it is a hw device.
-pub fn status_file(dev: &str) -> Option<PathBuf> {
-    let (card, d) = parse_hw_device(dev)?;
+/// Path of the playback substream status for an ALSA card + device number.
+fn status_file_for(card: &str, device: u32) -> PathBuf {
     let card_dir = if card.chars().all(|c| c.is_ascii_digit()) {
         format!("card{card}")
     } else {
-        card
+        card.to_string()
     };
-    Some(
-        proc_root()
-            .join(card_dir)
-            .join(format!("pcm{d}p"))
-            .join("sub0")
-            .join("status"),
-    )
+    proc_root()
+        .join(card_dir)
+        .join(format!("pcm{device}p"))
+        .join("sub0")
+        .join("status")
+}
+
+/// Path of the playback substream status for an ALSA device string, if it is a hw device.
+pub fn status_file(dev: &str) -> Option<PathBuf> {
+    let (card, d) = parse_hw_device(dev)?;
+    Some(status_file_for(&card, d))
+}
+
+fn substream_closed(path: &std::path::Path) -> Option<bool> {
+    let s = std::fs::read_to_string(path).ok()?;
+    Some(s.trim() == "closed")
+}
+
+/// True when the Cortex-M7 LPA substream (`pcm2p`) on this card exists and is currently open.
+pub fn m7_substream_open(dev: &str) -> bool {
+    let Some((card, d)) = parse_hw_device(dev) else {
+        return false;
+    };
+    if !SAI3_DEVICES.contains(&d) {
+        return false;
+    }
+    substream_closed(&status_file_for(&card, 2)) == Some(false)
 }
 
 /// Some(true) = closed (free), Some(false) = open by someone, None = unknown (not a hw device / no procfs).
+///
+/// For SAI3-sharing devices (`pcm0p`, `pcm2p` M7 LPA, `pcm3p` FPGA Remaster), also verifies that any existing
+/// sibling SAI3 substream on the same card is closed so opening `hw:<card>,0` never races an M7 release.
 pub fn device_free(dev: &str) -> Option<bool> {
-    let p = status_file(dev)?;
-    let s = std::fs::read_to_string(p).ok()?;
-    Some(s.trim() == "closed")
+    let (card, d) = parse_hw_device(dev)?;
+    if !substream_closed(&status_file_for(&card, d))? {
+        return Some(false);
+    }
+    if SAI3_DEVICES.contains(&d) {
+        for &sib in &SAI3_DEVICES {
+            if sib != d && substream_closed(&status_file_for(&card, sib)) == Some(false) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// The environment the handoff talks to (real MPD + procfs, or a fake in tests).
@@ -85,6 +121,9 @@ pub trait DacEnv {
     fn mpd_pause_if_playing(&mut self) -> Option<String>;
     fn mpd_stop(&mut self) -> bool;
     fn device_free(&mut self) -> Option<bool>;
+    fn m7_was_open(&mut self) -> bool {
+        false
+    }
     fn sleep(&mut self, d: Duration);
 }
 
@@ -102,6 +141,9 @@ impl DacEnv for RealEnv<'_> {
     }
     fn device_free(&mut self) -> Option<bool> {
         device_free(self.device)
+    }
+    fn m7_was_open(&mut self) -> bool {
+        m7_substream_open(self.device)
     }
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d)
@@ -134,6 +176,7 @@ fn wait_free(env: &mut dyn DacEnv, limit: Duration) -> Option<bool> {
 /// Make sure MPD has let go of the DAC. Ok when the device is closed (or its state can't be read: then the
 /// non-blocking open is the judge), Err(Busy) when it stays open.
 pub fn release_mpd(env: &mut dyn DacEnv, device: &str) -> Result<Handoff> {
+    let had_m7 = env.m7_was_open();
     let before = env.mpd_pause_if_playing();
     let mut h = Handoff {
         paused_mpd: before.as_deref() == Some("play"),
@@ -141,12 +184,20 @@ pub fn release_mpd(env: &mut dyn DacEnv, device: &str) -> Result<Handoff> {
         stopped_mpd: false,
     };
     match wait_free(env, PAUSE_WAIT) {
-        Some(true) | None => return Ok(h),
+        Some(true) | None => {
+            if had_m7 {
+                env.sleep(M7_RELEASE_SETTLE);
+            }
+            return Ok(h);
+        }
         Some(false) => {}
     }
     if h.mpd_before.is_some() && env.mpd_stop() {
         h.stopped_mpd = true;
         if wait_free(env, STOP_WAIT) != Some(false) {
+            if had_m7 {
+                env.sleep(M7_RELEASE_SETTLE);
+            }
             return Ok(h);
         }
     }
@@ -217,6 +268,8 @@ mod tests {
         paused: bool,
         stopped: bool,
         unknown: bool,
+        m7_open: bool,
+        sleeps: Vec<Duration>,
     }
 
     impl DacEnv for Fake {
@@ -243,7 +296,12 @@ mod tests {
             }
             Some(matches!(self.free_after_pause, Some(n) if self.polls > n))
         }
-        fn sleep(&mut self, _d: Duration) {}
+        fn m7_was_open(&mut self) -> bool {
+            self.m7_open
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.sleeps.push(d);
+        }
     }
 
     fn fake(state: &'static str, after: Option<u32>, after_stop: bool) -> Fake {
@@ -255,6 +313,8 @@ mod tests {
             paused: false,
             stopped: false,
             unknown: false,
+            m7_open: false,
+            sleeps: Vec::new(),
         }
     }
 
@@ -317,15 +377,41 @@ mod tests {
     }
 
     #[test]
+    fn m7_handoff_waits_for_settle() {
+        let mut f = fake("play", Some(2), false);
+        f.m7_open = true;
+        let h = release_mpd(&mut f, "hw:imxaudiocxd3778,0").unwrap();
+        assert!(h.paused_mpd && !h.stopped_mpd);
+        assert_eq!(f.sleeps.last(), Some(&M7_RELEASE_SETTLE));
+    }
+
+    #[test]
     fn proc_status_file() {
         let d = std::env::temp_dir().join(format!("cs-proc-{}", std::process::id()));
-        let sub = d.join("imxaudiocxd3778/pcm0p/sub0");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("status"), "closed\n").unwrap();
+        let sub0 = d.join("imxaudiocxd3778/pcm0p/sub0");
+        let sub2 = d.join("imxaudiocxd3778/pcm2p/sub0");
+        let sub3 = d.join("imxaudiocxd3778/pcm3p/sub0");
+        std::fs::create_dir_all(&sub0).unwrap();
+        std::fs::create_dir_all(&sub2).unwrap();
+        std::fs::create_dir_all(&sub3).unwrap();
+        std::fs::write(sub0.join("status"), "closed\n").unwrap();
+        std::fs::write(sub2.join("status"), "closed\n").unwrap();
+        std::fs::write(sub3.join("status"), "closed\n").unwrap();
         // SAFETY: single-threaded use of this variable in this test binary (no other test reads it).
         unsafe { std::env::set_var("CAPSTAN_STREAM_PROC_ASOUND", &d) };
         assert_eq!(device_free("hw:imxaudiocxd3778,0"), Some(true));
-        std::fs::write(sub.join("status"), "state: RUNNING\nowner_pid   : 1\n").unwrap();
+        assert!(!m7_substream_open("hw:imxaudiocxd3778,0"));
+        // M7 LPA substream (pcm2p) open -> hw:...,0 must report busy so SAI3 is not raced.
+        std::fs::write(sub2.join("status"), "state: RUNNING\nowner_pid   : 1\n").unwrap();
+        assert_eq!(device_free("hw:imxaudiocxd3778,0"), Some(false));
+        assert!(m7_substream_open("hw:imxaudiocxd3778,0"));
+        std::fs::write(sub2.join("status"), "closed\n").unwrap();
+        // FPGA Remaster substream (pcm3p) open -> hw:...,0 must also wait.
+        std::fs::write(sub3.join("status"), "state: RUNNING\n").unwrap();
+        assert_eq!(device_free("hw:imxaudiocxd3778,0"), Some(false));
+        std::fs::write(sub3.join("status"), "closed\n").unwrap();
+        // Primary substream open -> busy; missing device -> None.
+        std::fs::write(sub0.join("status"), "state: RUNNING\nowner_pid   : 1\n").unwrap();
         assert_eq!(device_free("hw:imxaudiocxd3778,0"), Some(false));
         assert_eq!(device_free("hw:imxaudiocxd3778,5"), None);
         unsafe { std::env::remove_var("CAPSTAN_STREAM_PROC_ASOUND") };

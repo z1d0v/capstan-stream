@@ -14,7 +14,7 @@
 # (sets CAPSTAN_PREBUILT to the cross-built binary; build() then only checks it exists).
 pkgname=capstan-stream
 pkgver=0.9.0rc1
-pkgrel=1
+pkgrel=2
 pkgdesc="Capstan streaming daemon and CLI (TIDAL & Qobuz, bit-perfect) for the Sony NW-WM1AM2/WM1ZM2"
 arch=('aarch64' 'x86_64')
 url="https://github.com/z1d0v/capstan-stream"
