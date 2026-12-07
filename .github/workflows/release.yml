@@ -56,14 +56,10 @@ jobs:
           fi
           stage="${RUNNER_TEMP}/capstan-stream-${tag}-linux-aarch64"
           rm -rf "${stage}"
-          mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/share/systemd/user" "${stage}/share/applications"
+          mkdir -p "${stage}/bin" "${stage}/share/systemd/user"
           cp target/release/capstan-stream "${stage}/bin/capstan-stream"
           strip "${stage}/bin/capstan-stream" || true
-          cp ui/capstan-stream-ui "${stage}/bin/capstan-stream-ui"
-          cp -a ui/capstan_stream_ui "${stage}/lib/"
-          find "${stage}/lib" -name '__pycache__' -type d -exec rm -rf {} +
           cp packaging/capstan-stream.service "${stage}/share/systemd/user/"
-          cp packaging/capstan-stream-ui.desktop "${stage}/share/applications/"
           cp LICENSE README.md CHANGELOG.md "${stage}/"
           mkdir -p dist
           tar -czf "dist/capstan-stream-${tag}-linux-aarch64.tar.gz" -C "${RUNNER_TEMP}" "capstan-stream-${tag}-linux-aarch64"
@@ -128,7 +124,7 @@ jobs:
               print(f"capstan-stream {ver} release.")
           print()
           print("### Release Assets")
-          print(f"- `capstan-stream-{tag}-linux-aarch64.tar.gz` — stripped native `aarch64` Rust binary (`capstan-stream`), portrait UI (`capstan-stream-ui`), systemd user service, and desktop entry.")
+          print(f"- `capstan-stream-{tag}-linux-aarch64.tar.gz` — stripped native `aarch64` Rust streaming daemon & CLI (`capstan-stream`) and systemd user service.")
           print("- `SHA256SUMS` — SHA-256 checksum for verifying the archive.")
           PY
 
@@ -151,7 +147,7 @@ jobs:
               --notes-file dist/NOTES.md
               --target "${GITHUB_SHA}"
             )
-            if [ "${PRERELEASE}" = "true" ]; then
+            if [ "${PRERELEASE}" = "true" ] || [[ "${TAG}" == *rc* ]] || [[ "${TAG}" == *-* ]]; then
               args+=(--prerelease)
             else
               args+=(--latest)

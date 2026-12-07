@@ -15,7 +15,6 @@ cargo build --release --locked --target "$T"
 BIN="$PWD/target/$T/release/capstan-stream"
 max=$(aarch64-linux-gnu-objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
 echo "highest glibc symbol: $max (the player has 2.43)"
-python3 -m unittest discover -s ui/tests
 mkdir -p packaging/out
 conf=$(mktemp); trap 'rm -f "$conf"' EXIT
 cat /etc/makepkg.conf > "$conf"

@@ -3,6 +3,14 @@
 All notable changes to `capstan-stream` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0-rc.1] - 2026-12-07
+
+### Changed
+- **Pure-Rust headless streaming daemon & CLI:** Retired the standalone Python/GTK3
+  `capstan-stream-ui` app now that Capstan 0.9.0 integrates Streaming mode directly
+  into the unified `capstan-player-ui` (eliminating duplicate UI code, GTK3/Python
+  dependencies, and separate app cold-start overhead).
+
 ## [0.8.1] - 2026-12-07
 
 ### Added
