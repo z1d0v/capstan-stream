@@ -1142,10 +1142,8 @@ mod tests {
             "capstan-levels-hold-tap-{}.sock",
             std::process::id()
         ));
-        let hold_path = std::env::temp_dir().join(format!(
-            "capstan-levels-hold-{}.hold",
-            std::process::id()
-        ));
+        let hold_path =
+            std::env::temp_dir().join(format!("capstan-levels-hold-{}.hold", std::process::id()));
         let _ = std::fs::remove_file(&tap_path);
         std::fs::write(&hold_path, "panel off\n").expect("write hold");
         let rx = UnixDatagram::bind(&tap_path).expect("bind tap sock");
