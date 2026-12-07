@@ -3,6 +3,29 @@
 All notable changes to `capstan-stream` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.1] - 2026-12-07
+
+### Added
+- **Live spectrum tap (`LevelsTapSink`):** Non-blocking `44.1 kHz s16le` stereo
+  feed to `$XDG_RUNTIME_DIR/capstan-levels.tap` (zero cost when `capstan-levels`
+  is inactive), powering the live Spectrum page during streaming playback.
+- **Full library-player UI parity (`capstan-stream-ui`):** Matched
+  `capstan-player-ui` across cover stage (`624×624` sharp artwork), status-bar
+  clearance (`PLAYER_ROW_Y = 104`), symmetrical top-right Queue icon (`≡`),
+  clean `2 px` seek bar with `-remaining` countdown, pure 3-button transport
+  (Stop moved to the Queue header), horizontal cover ↔ live Spectrum swipe with
+  pagination dots, pixel-matched floating mini-player, `220×220` album header
+  with `Play` + `Shuffle` pills, modern grouped-card Sound tab with Vinyl
+  Processor and `Equalizer & full DSP controls ›` jump, and translucent touch
+  press wash.
+- **Native `aarch64` CI build:** Added an `ubuntu-24.04-arm` job to CI that
+  builds and uploads the stripped `capstan-stream` binary artifact on every push.
+
+### Fixed
+- **Stream-to-library MPD handoff:** Starting local MPD playback now stops any
+  active *or* paused stream (`stop_for_local_mpd`) and clears `stream.json` so
+  the local player and mini-player immediately take over.
+
 ## [0.8.0] - 2026-12-04
 
 Initial public release of `capstan-stream`, version-aligned with Capstan 0.8.0.

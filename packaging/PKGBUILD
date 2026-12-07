@@ -13,8 +13,8 @@
 # Build: native `makepkg` on the player/an aarch64 Arch box, or cross from x86_64 with build-aarch64.sh
 # (sets CAPSTAN_PREBUILT to the cross-built binary; build() then only checks it exists).
 pkgname=capstan-stream
-pkgver=0.8.0
-pkgrel=13
+pkgver=0.8.1
+pkgrel=1
 pkgdesc="Capstan streaming daemon and CLI (TIDAL & Qobuz, bit-perfect) for the Sony NW-WM1AM2/WM1ZM2"
 arch=('aarch64' 'x86_64')
 url="https://github.com/z1d0v/capstan-stream"
